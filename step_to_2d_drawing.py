@@ -28,6 +28,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -220,6 +221,15 @@ class FeatureGroup:
     mount_kind: str = ""  # "HOLE" | "TAP" | ""
     model_tree_name: str = ""
     work_spec: str = ""
+    is_1sh10: bool = False
+    sh10_start_depth: float = 0.0
+    oblique_entry_face: str = ""
+    oblique_angle_deg: float = 0.0
+    oblique_depth: float = 0.0
+    oblique_eccentric: bool = False
+    oblique_face_pt: Optional[np.ndarray] = None
+    linked_obliques: List["FeatureGroup"] = field(default_factory=list)
+    parent_group: Optional["FeatureGroup"] = None
 
 
 # =============================================================================
@@ -1290,8 +1300,8 @@ STD_PORT_LABELS: Dict[str, str] = {
     "PF38": "PF3/8", "PF3_8": "PF3/8", "PF3-8": "PF3/8",
     "PF12": "PF1/2", "PF1_2": "PF1/2", "PF1-2": "PF1/2",
     "PF34": "PF3/4", "PF3_4": "PF3/4", "PF3-4": "PF3/4",
-    "PF1":  "PF1",   "PF1-1_4": "PF1-1/4", "PF1-1_2": "PF1-1/2",
-    "PT18": "PT1/8", "PT14": "PT1/4", "PT38": "PT3/8", "PT12": "PT1/2", "PT34": "PT3/4",
+    "PF1":  "PF1",   "PF114": "PF1-1/4", "PF1-1_4": "PF1-1/4", "PF1-1_2": "PF1-1/2",
+    "PT18": "PT1/8", "PT14": "PT1/4", "PT38": "PT3/8", "PT12": "PT1/2", "PT34": "PT3/4", "PT114": "PT1-1/4",
     "M7_PLUG": "M7 PLUG", "M7PLUG_TOOL": "M7 PLUG",
 }
 
@@ -1328,6 +1338,8 @@ CAVITY_DB: List[Tuple[str, str, List[Tuple[float, float]], bool]] = [
     ("PF12",    "PF1/2",           [(29.0, 34.8), (18.2, 21.8)], False),
     ("PF34",    "PF3/4",           [(41.0, 46.5), (23.5, 27.2)], False),
     ("PF1",     "PF1",             [(47.5, 55.0), (29.5, 34.0)], False),
+    ("PF114",   "PF1-1/4",         [(55.0, 62.0), (38.0, 42.5)], False),
+    ("PF1-1_2", "PF1-1/2",         [(62.0, 70.0), (44.0, 48.5)], False),
     ("PT18",    "PT1/8",           [(8.0, 9.6)], False),
     ("PT14",    "PT1/4",           [(10.6, 13.6)], False),
     ("PT38",    "PT3/8",           [(13.8, 17.0)], False),
@@ -1336,9 +1348,12 @@ CAVITY_DB: List[Tuple[str, str, List[Tuple[float, float]], bool]] = [
     ("CAV-3C",  "CAV-3C",          [(43.5, 46.5), (29.5, 31.0), (27.5, 28.6), (26.5, 27.6), (24.5, 25.6)], True),
     ("10W-2",   "10W-2",           [(29.2, 31.0), (19.8, 21.4)], True),
     ("NCS04-3", "NCS04-3",         [(22.3, 23.8), (16.0, 17.1), (14.5, 15.6), (13.5, 14.5)], True),
+    ("NCS06-3", "NCS06-3",         [(27.5, 28.6), (22.5, 23.5), (21.5, 22.5), (19.7, 20.7), (18.5, 19.5), (17.5, 18.5)], True),
     ("CAV02-2", "CAV02-2",         [(31.2, 33.0), (18.6, 19.6), (17.0, 18.0), (12.2, 13.2), (11.2, 12.2)], True),
+    ("CAV04-2", "CAV04-2",         [(31.2, 33.0), (21.7, 22.7), (19.9, 20.9), (17.0, 18.0)], True),
     ("CAV04-3", "CAV04-3",         [(31.2, 33.0), (21.7, 22.7), (19.9, 20.9), (17.0, 18.0), (15.4, 16.4), (14.5, 15.5)], True),
     ("CAV-3M",  "CAV-3M",          [(47.0, 49.0), (39.0, 41.0), (32.5, 34.0), (30.5, 32.0), (29.3, 30.8)], True),
+    ("ISO-7789-22-04-0-98", "ISO-7789-22-04-0-98", [(35.2, 36.8), (21.5, 22.5), (20.0, 21.0), (18.5, 19.5), (16.5, 17.5)], True),
 ]
 for _ck, _ent in SUN_WINNER_DB.items():
     CAVITY_DB.append((
@@ -1365,24 +1380,68 @@ def _normalize_cav_key(name: str) -> str:
     return s_clean
 
 
-def _detect_entry_std_port(g: FeatureGroup, dims: Tuple[float, float, float]) -> Optional[Tuple[str, str]]:
-    """진입면 순서 + 고유 직경 수(<=4) 기반으로 표준 PF / M7 PLUG 1차 확정.
-    반환: (norm_key, display_label) 또는 None
+def _detect_1sh10_cavity(g: FeatureGroup, dims: Tuple[float, float, float]) -> Optional[Tuple[str, float]]:
+    """1SH10 (A16927) 카트리지 셔틀 밸브 캐비티 자동 감지 + 실제 진입면 방향 교정.
+    필수 동축 직경 4단: Ø11.25(1.5~6L) -> Ø10.0(4~12L) -> Ø8.6(3.5~10L) -> Ø6.0(2.5~9L).
+    반환: (real_entry_face, sh10_start_depth_mm) 또는 None
     """
     if g.entry_face == "INTERNAL" or not g.segs:
         return None
-    dias_u = set(round(s.dia, 1) for s in g.segs)
-    if len(dias_u) > 4:
+    s11 = [s for s in g.segs if 11.15 <= s.dia <= 11.35 and 1.5 <= s.length <= 6.0]
+    s10 = [s for s in g.segs if 9.80 <= s.dia <= 10.20 and 4.0 <= s.length <= 12.0]
+    s86 = [s for s in g.segs if 8.40 <= s.dia <= 8.80 and 3.5 <= s.length <= 10.0]
+    s60 = [s for s in g.segs if 5.80 <= s.dia <= 6.20 and 2.5 <= s.length <= 9.0]
+    if not (s11 and s10 and s86 and s60):
+        return None
+    seg11 = s11[0]
+    seg60 = s60[0]
+    m11 = 0.5 * (seg11.p0 + seg11.p1)
+    m60 = 0.5 * (seg60.p0 + seg60.p1)
+    inward = m60 - m11
+    nrm = float(np.linalg.norm(inward))
+    if nrm < 1e-4:
+        return None
+    inward /= nrm
+    in_normals = {
+        "LEFT":   np.array([1.0,  0.0,  0.0]),
+        "RIGHT":  np.array([-1.0, 0.0,  0.0]),
+        "TOP":    np.array([0.0,  1.0,  0.0]),
+        "BOTTOM": np.array([0.0, -1.0,  0.0]),
+        "FRONT":  np.array([0.0,  0.0,  1.0]),
+        "BACK":   np.array([0.0,  0.0, -1.0]),
+    }
+    real_face = max(in_normals.items(), key=lambda kv: float(np.dot(inward, kv[1])))[0]
+    d0 = _depth_from_face_3d(seg11.p0, real_face, dims)
+    d1 = _depth_from_face_3d(seg11.p1, real_face, dims)
+    return (real_face, min(d0, d1))
+
+
+def _detect_entry_std_port_on_face(
+    g: FeatureGroup,
+    fn: str,
+    dims: Tuple[float, float, float],
+    max_depth: float = 22.0,
+) -> Optional[Tuple[str, str]]:
+    """임의의 외곽면 fn 기준 깊이 <= max_depth 구간의 진입 시퀀스로 표준 PF / M7 PLUG 감지.
+    반환: (norm_key, display_label) 또는 None
+    """
+    if fn == "INTERNAL" or not g.segs:
         return None
     segs_d = []
     for s in g.segs:
-        d0 = _depth_from_face_3d(s.p0, g.entry_face, dims)
-        d1 = _depth_from_face_3d(s.p1, g.entry_face, dims)
-        segs_d.append((min(d0, d1), max(d0, d1), s.dia))
-    segs_d.sort(key=lambda x: (x[0], -x[2]))
-    if segs_d[0][0] > 0.2:
+        d0 = _depth_from_face_3d(s.p0, fn, dims)
+        d1 = _depth_from_face_3d(s.p1, fn, dims)
+        lo, hi = min(d0, d1), max(d0, d1)
+        if lo <= max_depth:
+            segs_d.append((lo, hi, s.dia))
+    if not segs_d:
         return None
-    # 진입 스팟페이스(d0 <= 0.2) 바로 뒤 직경 시퀀스 확인
+    segs_d.sort(key=lambda x: (x[0], -x[2]))
+    if segs_d[0][0] > 0.25:
+        return None
+    dias_u = set(round(x[2], 1) for x in segs_d)
+    if len(dias_u) > 4:
+        return None
     d_ent = segs_d[0][2]
     d_next = segs_d[1][2] if len(segs_d) >= 2 else 0.0
     all_d = [x[2] for x in segs_d]
@@ -1401,6 +1460,18 @@ def _detect_entry_std_port(g: FeatureGroup, dims: Tuple[float, float, float]) ->
             if any(r_tap[0] <= dd <= r_tap[1] for dd in all_d) or len(segs_d) == 2:
                 return (key, lbl)
     return None
+
+
+def _detect_entry_std_port(g: FeatureGroup, dims: Tuple[float, float, float]) -> Optional[Tuple[str, str]]:
+    """진입면 순서 + 고유 직경 수(<=4) 기반으로 표준 PF / M7 PLUG 1차 확정.
+    반환: (norm_key, display_label) 또는 None
+    """
+    if g.entry_face == "INTERNAL" or g.is_1sh10 or not g.segs:
+        return None
+    dias_u = set(round(s.dia, 1) for s in g.segs)
+    if len(dias_u) > 4:
+        return None
+    return _detect_entry_std_port_on_face(g, g.entry_face, dims, max_depth=1e9)
 
 
 def _format_std_port_or_cavity(prt_name: str) -> Tuple[str, bool]:
@@ -1552,13 +1623,20 @@ def parse_creo_prt_metadata(prt_path: Optional[Path]) -> Dict:
             except Exception:
                 pass
 
-        feat_hdr_prefix = b"\xe2\x00\x18\xe5\xe2\x18\x18\x18\xe3"
+        feat_hdr_prefixes = [
+            b"\xe2\x00\x18\xe5\xe2\x18\x18\x18\xe3",
+            b"\xf1\xf7\x80\xe3\xe3",
+        ]
         for fid, fid_b, nm in raw_named:
             if len(nm) < 2 or _CREO_AUTO_NAME_RE.match(nm):
                 continue
             # 피처 본문 레코드 위치 탐색
-            pat = feat_hdr_prefix + fid_b
-            rec_pos = data.find(pat)
+            rec_pos = -1
+            for pfx in feat_hdr_prefixes:
+                rp = data.find(pfx + fid_b)
+                if rp >= 0:
+                    rec_pos = rp
+                    break
             sketch_nm = ""
             bbox_creo = None
             screw_sz = ""
@@ -1769,11 +1847,36 @@ def _measure_cavity_ls(g: FeatureGroup, dims: Tuple[float, float, float]) -> Tup
     return ls, None
 
 
+def _map_jis_oring_name(d_out: float, dep: float) -> str:
+    if 11.5 <= d_out <= 12.6 and 1.1 <= dep <= 1.8:
+        return "P9"
+    if 12.7 <= d_out <= 13.8 and 1.1 <= dep <= 1.8:
+        return "P10"
+    if 15.5 <= d_out <= 17.0 and 1.3 <= dep <= 2.3:
+        return "P12"
+    if 23.0 <= d_out <= 25.5:
+        return "P18"
+    if 27.0 <= d_out <= 29.0:
+        return "P22A"
+    if 29.2 <= d_out <= 31.2:
+        return "P24"
+    if 31.5 <= d_out <= 34.0:
+        return "P26"
+    if 35.0 <= d_out <= 36.8:
+        return "P30"
+    if 37.0 <= d_out <= 39.2:
+        return "P32"
+    if 39.3 <= d_out <= 41.5:
+        return "P34"
+    return ""
+
+
 def _detect_face_oring(g: FeatureGroup, dims: Tuple[float, float, float]) -> Optional[Tuple[str, float, float]]:
-    """진입면(d0 <= 0.15) 동심 면 오링홈(P32 등) 자동 인식.
+    """진입면(d0 <= 0.15) 동심 면 오링홈(P9/P10/P12/P18/P22A/P24/P26/P32/P34) 자동 인식.
+    2단 동심 원통(깊이 1.1~4.0mm) 및 단일 얕은 포켓(경사드릴 진입, 깊이 1.1~3.5mm) 모두 지원.
     반환: (jis_name, outer_dia, depth) 또는 None
     """
-    if g.entry_face == "INTERNAL" or len(g.segs) < 2:
+    if g.entry_face == "INTERNAL" or not g.segs:
         return None
     entry_segs = []
     for s in g.segs:
@@ -1781,23 +1884,27 @@ def _detect_face_oring(g: FeatureGroup, dims: Tuple[float, float, float]) -> Opt
         d1 = _depth_from_face_3d(s.p1, g.entry_face, dims)
         if min(d0, d1) <= 0.15:
             entry_segs.append((max(d0, d1) - min(d0, d1), s.dia))
-    if len(entry_segs) < 2:
+    if not entry_segs:
         return None
-    for i in range(len(entry_segs)):
-        for j in range(i + 1, len(entry_segs)):
-            la, da = entry_segs[i]
-            lb, db = entry_segs[j]
-            if 1.4 <= la <= 4.0 and abs(la - lb) <= 0.3:
-                d_out, d_in = max(da, db), min(da, db)
-                if 2.5 <= d_out - d_in <= 12.0:
-                    p_name = ""
-                    if 37.0 <= d_out <= 40.5:   p_name = "P32"
-                    elif 31.0 <= d_out <= 34.0: p_name = "P26"
-                    elif 27.0 <= d_out <= 30.0: p_name = "P22"
-                    elif 23.0 <= d_out <= 26.0: p_name = "P18"
-                    elif 15.5 <= d_out <= 17.0: p_name = "P12"
-                    if p_name:
-                        return (p_name, d_out, 0.5 * (la + lb))
+    if len(entry_segs) >= 2:
+        for i in range(len(entry_segs)):
+            for j in range(i + 1, len(entry_segs)):
+                la, da = entry_segs[i]
+                lb, db = entry_segs[j]
+                if 1.1 <= la <= 4.0 and abs(la - lb) <= 0.4:
+                    d_out, d_in = max(da, db), min(da, db)
+                    if 2.0 <= d_out - d_in <= 13.0:
+                        dep = 0.5 * (la + lb)
+                        p_name = _map_jis_oring_name(d_out, dep)
+                        if p_name:
+                            return (p_name, d_out, dep)
+    # 단일 얕은 포켓 원통(경사드릴 진입용: P22A Ø28×2.7L, P9 Ø12×1.4L 등)
+    if len(g.segs) == 1 and len(entry_segs) == 1:
+        la, da = entry_segs[0]
+        if 1.1 <= la <= 3.5:
+            p_name = _map_jis_oring_name(da, la)
+            if p_name:
+                return (p_name, da, la)
     return None
 
 
@@ -1834,15 +1941,352 @@ def _smart_drill_depth(
     return max_d_cyl
 
 
+def _oblique_axis_extents(
+    ob: FeatureGroup,
+    cone_segs: List[ConeSeg],
+) -> Tuple[np.ndarray, float, float, float, float, bool, bool]:
+    """경사드릴 축상 원통/원뿔 끝점 및 양단 드릴 날끝 여부 산출."""
+    ax = ob.axis
+    p_ref = ob.segs[0].p0
+    ts_cyl = [float(np.dot(pt - p_ref, ax)) for s in ob.segs for pt in (s.p0, s.p1)]
+    t_cyl_lo, t_cyl_hi = min(ts_cyl), max(ts_cyl)
+    t_all_lo, t_all_hi = t_cyl_lo, t_cyl_hi
+    tip_lo, tip_hi = False, False
+    for cn in cone_segs:
+        if abs(float(np.dot(cn.axis, ax))) <= 0.995:
+            continue
+        w = cn.p0 - p_ref
+        if float(np.linalg.norm(w - np.dot(w, ax) * ax)) >= 0.45:
+            continue
+        tc0 = float(np.dot(cn.p0 - p_ref, ax))
+        tc1 = float(np.dot(cn.p1 - p_ref, ax))
+        lo_c, hi_c = min(tc0, tc1), max(tc0, tc1)
+        if lo_c < t_cyl_lo - 0.1:
+            tip_lo = True
+        if hi_c > t_cyl_hi + 0.1:
+            tip_hi = True
+        t_all_lo = min(t_all_lo, lo_c)
+        t_all_hi = max(t_all_hi, hi_c)
+    return p_ref, t_cyl_lo, t_cyl_hi, t_all_lo, t_all_hi, tip_lo, tip_hi
+
+
+def _oblique_angle_for_face(axis: np.ndarray, face: str) -> float:
+    """진입 외곽면 표면 기준 예각(0° < ang < 90°)."""
+    n_out = VIEW_OUT_NORMAL[face]
+    return math.degrees(math.asin(min(1.0, abs(float(np.dot(axis, n_out))))))
+
+
+def _ray_face_intersection(
+    p_ref: np.ndarray,
+    axis: np.ndarray,
+    face: str,
+    dims: Tuple[float, float, float],
+) -> Optional[Tuple[float, np.ndarray]]:
+    """경사 축선과 외곽면 평면의 교점 (t_face, p_face)."""
+    W, H, D = dims
+    face_map = {
+        "LEFT":   (0, 0.0),
+        "RIGHT":  (0, W),
+        "TOP":    (1, 0.0),
+        "BOTTOM": (1, H),
+        "FRONT":  (2, 0.0),
+        "BACK":   (2, D),
+    }
+    if face not in face_map:
+        return None
+    ci, pv = face_map[face]
+    denom = float(axis[ci])
+    if abs(denom) < 0.15:
+        return None
+    t_face = (pv - float(p_ref[ci])) / denom
+    p_face = p_ref + t_face * axis
+    if -5.0 <= p_face[0] <= W + 5.0 and -5.0 <= p_face[1] <= H + 5.0 and -5.0 <= p_face[2] <= D + 5.0:
+        return (t_face, p_face)
+    return None
+
+
+def _compute_oblique_depth(
+    ob: FeatureGroup,
+    t_face: float,
+    p_face: np.ndarray,
+    parent_eg: Optional[FeatureGroup],
+    ext_groups: List[FeatureGroup],
+    cone_segs: List[ConeSeg],
+) -> float:
+    """진입면 교점 p_face 기준 실가공 깊이 L 산출."""
+    p_ref, t_cyl_lo, t_cyl_hi, t_all_lo, t_all_hi, tip_lo, tip_hi = _oblique_axis_extents(ob, cone_segs)
+    ax = ob.axis
+    ob_dia = max((s.dia for s in ob.segs), default=0.0)
+    if abs(t_cyl_lo - t_face) >= abs(t_cyl_hi - t_face):
+        L_face_cyl = abs(t_cyl_lo - t_face)
+        L_face_tip = abs(t_all_lo - t_face)
+        far_has_tip = tip_lo
+        p_far = p_ref + t_all_lo * ax
+    else:
+        L_face_cyl = abs(t_cyl_hi - t_face)
+        L_face_tip = abs(t_all_hi - t_face)
+        far_has_tip = tip_hi
+        p_far = p_ref + t_all_hi * ax
+
+    if far_has_tip:
+        return L_face_tip
+
+    dir_far = p_far - p_face
+    dn = float(np.linalg.norm(dir_far))
+    if dn < 1e-6:
+        return L_face_cyl
+    u_far = dir_far / dn
+    best_L = None
+    best_d = 999.0
+    for eg2 in ext_groups:
+        if eg2 is parent_eg or eg2 is ob:
+            continue
+        for s2 in eg2.segs:
+            if s2.dia > 16.0:
+                continue
+            d_s, _ = _seg_seg_dist_3d(p_far, p_far, s2.p0, s2.p1)
+            if d_s <= s2.r + ob_dia * 0.6 + 1.5:
+                _, mid_j = _seg_seg_dist_3d(p_face, p_far + 20.0 * u_far, s2.p0, s2.p1)
+                L_to_axis = float(np.linalg.norm(mid_j - p_face))
+                if L_face_cyl < L_to_axis <= L_face_cyl + 0.55 * s2.dia + 2.5:
+                    if d_s < best_d:
+                        best_d = d_s
+                        best_L = L_to_axis
+    return best_L if best_L is not None else L_face_cyl
+
+
+def _resolve_oblique_drills(
+    groups: List[FeatureGroup],
+    dims: Tuple[float, float, float],
+    cone_segs: List[ConeSeg],
+) -> None:
+    """경사가공(Oblique Drilling) 3유형(A-1 오링홈, A-2 단독 외면, B 캐비티 내부) 자동 분류·바인딩."""
+    all_faces = ("LEFT", "RIGHT", "TOP", "BOTTOM", "FRONT", "BACK")
+    ext_groups = [g for g in groups if g.entry_face != "INTERNAL" and not any(s.is_oblique for s in g.segs)]
+    ob_groups = [g for g in groups if any(s.is_oblique for s in g.segs)]
+
+    for eg in ext_groups:
+        eg.linked_obliques = []
+    for ob in ob_groups:
+        ob.parent_group = None
+        ob.oblique_entry_face = ""
+        ob.oblique_angle_deg = 0.0
+        ob.oblique_depth = 0.0
+        ob.oblique_eccentric = False
+        ob.oblique_face_pt = None
+
+    def _is_shallow_oring_group(eg: FeatureGroup) -> bool:
+        if eg.is_mounting or eg.is_cavity or eg.is_1sh10:
+            return False
+        if _detect_face_oring(eg, dims) is not None:
+            return True
+        if not eg.thru:
+            max_d = max((max(_depth_from_face_3d(s.p0, eg.entry_face, dims),
+                             _depth_from_face_3d(s.p1, eg.entry_face, dims)) for s in eg.segs), default=99.0)
+            if max_d <= 4.5:
+                return True
+        return False
+
+    shallow_groups = [eg for eg in ext_groups if _is_shallow_oring_group(eg)]
+
+    for ob in ob_groups:
+        if not ob.segs:
+            continue
+        p_ref, t_cyl_lo, t_cyl_hi, _, _, _, _ = _oblique_axis_extents(ob, cone_segs)
+
+        # 유형 A-1: 얕은 면 오링홈/스팟페이스 포트 진입 경사드릴
+        best_a1 = None
+        best_a1_key = (999.0, 999.0)
+        for eg in shallow_groups:
+            hit_f = _ray_face_intersection(p_ref, ob.axis, eg.entry_face, dims)
+            if hit_f is None:
+                continue
+            t_face, p_face = hit_f
+            # 교점이 원통의 진입 측 바깥 또는 인근(<= 5.0mm)에 있어야 함
+            near_d = min(abs(t_cyl_lo - t_face), abs(t_cyl_hi - t_face))
+            if not ((t_face <= t_cyl_lo + 5.0) or (t_face >= t_cyl_hi - 5.0)) or near_d > 5.0:
+                continue
+            d_2d = float(np.linalg.norm(p_face - eg.anchor))
+            max_r = max((s.r for s in eg.segs), default=0.0)
+            if d_2d <= max_r + 2.0:
+                key = (round(near_d, 2), round(d_2d, 2))
+                if key < best_a1_key:
+                    best_a1_key = key
+                    best_a1 = (eg, t_face, p_face, d_2d)
+        if best_a1 is not None:
+            eg, t_face, p_face, d_2d = best_a1
+            ob.parent_group = eg
+            ob.oblique_entry_face = eg.entry_face
+            ob.oblique_face_pt = p_face
+            ob.oblique_angle_deg = _oblique_angle_for_face(ob.axis, eg.entry_face)
+            ob.oblique_depth = _compute_oblique_depth(ob, t_face, p_face, eg, ext_groups, cone_segs)
+            ob.oblique_eccentric = (d_2d > 1.5)
+            eg.linked_obliques.append(ob)
+            continue
+
+        # 유형 A-2: 외곽면 직접 진입 단독 경사포트 (near <= 1.2mm)
+        best_a2 = None
+        best_a2_near = 999.0
+        for fn in all_faces:
+            hit_f = _ray_face_intersection(p_ref, ob.axis, fn, dims)
+            if hit_f is None:
+                continue
+            t_face, p_face = hit_f
+            near_d = min(abs(t_cyl_lo - t_face), abs(t_cyl_hi - t_face))
+            if ((t_face <= t_cyl_lo + 1.2) or (t_face >= t_cyl_hi - 1.2)) and near_d <= 1.2:
+                ang = _oblique_angle_for_face(ob.axis, fn)
+                if 5.0 <= ang <= 85.0 and near_d < best_a2_near:
+                    best_a2_near = near_d
+                    best_a2 = (fn, t_face, p_face, ang)
+        if best_a2 is not None:
+            fn, t_face, p_face, ang = best_a2
+            ob.entry_face = fn
+            ob.open_faces = {fn}
+            ob.anchor = p_face.copy()
+            ob.oblique_entry_face = fn
+            ob.oblique_face_pt = p_face
+            ob.oblique_angle_deg = ang
+            ob.oblique_depth = _compute_oblique_depth(ob, t_face, p_face, None, ext_groups, cone_segs)
+            continue
+
+        # 유형 B: 캐비티/깊은 포트 내부 경사드릴
+        best_b = None
+        best_b_key = (9, 999.0)
+        for eg in ext_groups:
+            if eg.is_mounting:
+                continue
+            hit, jpt = _groups_intersect_3d(ob, eg)
+            if not hit or jpt is None:
+                continue
+            hit_f = _ray_face_intersection(p_ref, ob.axis, eg.entry_face, dims)
+            if hit_f is None:
+                continue
+            t_face, p_face = hit_f
+            if not ((t_face <= t_cyl_lo + 1.5) or (t_face >= t_cyl_hi - 1.5)):
+                # 교차점이 외면 진입 측에 위치하는지 확인 (내부 중간 교차는 타겟 포트일 수 있음)
+                continue
+            d_2d = float(np.linalg.norm(p_face - eg.anchor))
+            max_r = max((s.r for s in eg.segs), default=0.0)
+            if d_2d > max_r + 2.5:
+                continue
+            # p_face가 비교차 먼 끝점보다 eg 교차점에 가까워야 진입 부모
+            p_lo = p_ref + t_cyl_lo * ob.axis
+            p_hi = p_ref + t_cyl_hi * ob.axis
+            p_far_end = p_lo if np.linalg.norm(p_lo - p_face) >= np.linalg.norm(p_hi - p_face) else p_hi
+            if float(np.linalg.norm(jpt - p_face)) > float(np.linalg.norm(p_far_end - p_face)) + 0.1:
+                continue
+            prio = 0 if eg.is_cavity else 1
+            key = (prio, round(d_2d, 2))
+            if key < best_b_key:
+                best_b_key = key
+                best_b = (eg, t_face, p_face, d_2d)
+        if best_b is not None:
+            eg, t_face, p_face, d_2d = best_b
+            ob.parent_group = eg
+            ob.oblique_entry_face = eg.entry_face
+            ob.oblique_face_pt = p_face
+            ob.oblique_angle_deg = _oblique_angle_for_face(ob.axis, eg.entry_face)
+            ob.oblique_depth = _compute_oblique_depth(ob, t_face, p_face, eg, ext_groups, cone_segs)
+            ob.oblique_eccentric = (d_2d > 1.5)
+            eg.linked_obliques.append(ob)
+
+
+def _cavity_split_vs_opposite_port(
+    g: FeatureGroup,
+    dims: Tuple[float, float, float],
+    cone_segs: List[ConeSeg],
+) -> Optional[Tuple[float, float, float, float, str]]:
+    """양면 관통 일반 캐비티(예: CAV-3C)의 반대면에 표준 PF/M7 PLUG 포트가 동축으로 있는 경우 분리.
+    반환: (cav_core_d, cav_depth, opp_core_d, opp_depth, opp_std_label) 또는 None
+    """
+    if not (g.is_cavity and not g.is_1sh10 and g.thru and g.entry_face != "INTERNAL" and g.segs):
+        return None
+    opp_fn = OPPOSITE_FACE.get(g.entry_face)
+    if not opp_fn:
+        return None
+    opp_std = _detect_entry_std_port_on_face(g, opp_fn, dims, max_depth=22.0)
+    if opp_std is None:
+        return None
+
+    # 진입면 기준 깊이 순 정렬
+    segs_ent = []
+    for s in g.segs:
+        d0 = _depth_from_face_3d(s.p0, g.entry_face, dims)
+        d1 = _depth_from_face_3d(s.p1, g.entry_face, dims)
+        segs_ent.append((min(d0, d1), max(d0, d1), s.dia, s))
+    segs_ent.sort(key=lambda x: (x[0], -x[2]))
+
+    # 반대면 표준 포트 구간(opp_d <= 22mm) 최소 직경 탐색
+    opp_d_segs = []
+    for _, _, dia, s in segs_ent:
+        od0 = _depth_from_face_3d(s.p0, opp_fn, dims)
+        od1 = _depth_from_face_3d(s.p1, opp_fn, dims)
+        if min(od0, od1) <= 22.0:
+            opp_d_segs.append((min(od0, od1), max(od0, od1), dia, s))
+    if not opp_d_segs:
+        return None
+    opp_d_segs.sort(key=lambda x: (x[0], -x[2]))
+    d_opp_tap = min(x[2] for x in opp_d_segs)
+
+    # 진입면에서부터 내려오며 직경이 급격히 줄어드는 경계(반대면 세경 드릴 시작) 탐색
+    cav_segs = []
+    opp_segs = []
+    in_opp = False
+    cav_min_d = 1e9
+    for d0, d1, dia, s in segs_ent:
+        od0 = _depth_from_face_3d(s.p0, opp_fn, dims)
+        od1 = _depth_from_face_3d(s.p1, opp_fn, dims)
+        if not in_opp:
+            if min(od0, od1) <= 22.0 and cav_segs and (dia <= cav_min_d * 0.65 or dia < d_opp_tap * 0.98):
+                in_opp = True
+            elif cav_segs and dia <= cav_min_d * 0.65 and dia <= d_opp_tap + 0.5:
+                in_opp = True
+        if in_opp:
+            opp_segs.append((od0, od1, dia, s))
+        else:
+            cav_segs.append((d0, d1, dia, s))
+            cav_min_d = min(cav_min_d, dia)
+
+    if not cav_segs or not opp_segs:
+        return None
+
+    cav_core_d = min(x[2] for x in cav_segs)
+    cav_depth_cyl = max(x[1] for x in cav_segs)
+    opp_core_d = min(x[2] for x in opp_segs)
+    opp_depth_cyl = max(max(x[0], x[1]) for x in opp_segs)
+
+    # 동축 원뿔(118° 드릴 날끝 / 소경 테이퍼) 끝점 보정
+    cav_depth = cav_depth_cyl
+    opp_depth = opp_depth_cyl
+    for cn in cone_segs:
+        if abs(float(np.dot(cn.axis, g.axis))) < 0.995:
+            continue
+        wv = cn.p0 - g.anchor
+        if float(np.linalg.norm(wv - np.dot(wv, g.axis) * g.axis)) > 0.45:
+            continue
+        if 45.0 <= cn.semi_deg <= 70.0:
+            dc0 = _depth_from_face_3d(cn.p0, g.entry_face, dims)
+            dc1 = _depth_from_face_3d(cn.p1, g.entry_face, dims)
+            lo_c, hi_c = min(dc0, dc1), max(dc0, dc1)
+            if abs(lo_c - cav_depth_cyl) <= 0.5 and (hi_c - cav_depth_cyl) <= 0.45 * cav_core_d + 0.8:
+                cav_depth = max(cav_depth, hi_c)
+            oc0 = _depth_from_face_3d(cn.p0, opp_fn, dims)
+            oc1 = _depth_from_face_3d(cn.p1, opp_fn, dims)
+            lo_o, hi_o = min(oc0, oc1), max(oc0, oc1)
+            if abs(lo_o - opp_depth_cyl) <= 0.5 and (hi_o - opp_depth_cyl) <= 0.45 * opp_core_d + 0.8:
+                opp_depth = max(opp_depth, hi_o)
+
+    return (cav_core_d, cav_depth, opp_core_d, opp_depth, opp_std[1])
+
+
 def bind_prt_cavities_to_groups(
     groups: List[FeatureGroup],
     dims: Tuple[float, float, float],
     prt_meta: Dict,
     cone_segs: Optional[List[ConeSeg]] = None,
 ) -> None:
-    """3D .prt 가공홀 파일명 멀티셋과 직경 시그니처로 FeatureGroup에 cavity_file / 취부홀 / work_spec 바인딩."""
+    """3D .prt 가공홀 파일명 멀티셋과 직경 시그니처로 FeatureGroup에 cavity_file / 취부홀 / 1SH10 / 경사가공 / work_spec 바인딩."""
     external = [g for g in groups if g.entry_face != "INTERNAL"]
-    obliques = [g for g in groups if g.entry_face == "INTERNAL"]
     hole_files: List[str] = list(prt_meta.get("hole_files", []))
     cone_segs = cone_segs or []
 
@@ -1863,9 +2307,37 @@ def bind_prt_cavities_to_groups(
     assigned_groups = set()
     used_prt_idx = set()
 
-    # 0-1) 진입면 순서 기반 표준 PF / M7 PLUG 1차 확정 (절대 캐비티로 덮어쓰지 않음!)
+    # 0-0) 1SH10 (A16927) 최우선 확정 + 실제 진입면 방향 교정 (41062 F2~F9 FRONT->BACK 교정 등)
+    W_b, H_b, D_b = dims
     for gi, g in enumerate(external):
         if g.is_mounting:
+            continue
+        sh_det = _detect_1sh10_cavity(g, dims)
+        if sh_det is not None:
+            real_face, sh_start = sh_det
+            g.is_1sh10 = True
+            g.is_cavity = True
+            g.cavity_file = "1SH10"
+            g.sh10_start_depth = sh_start
+            if g.entry_face != real_face:
+                g.entry_face = real_face
+                if real_face == "TOP":      g.anchor[1] = 0.0
+                elif real_face == "BOTTOM": g.anchor[1] = H_b
+                elif real_face == "LEFT":   g.anchor[0] = 0.0
+                elif real_face == "RIGHT":  g.anchor[0] = W_b
+                elif real_face == "FRONT":  g.anchor[2] = 0.0
+                elif real_face == "BACK":   g.anchor[2] = D_b
+            assigned_groups.add(gi)
+            for pi, pname in enumerate(hole_files):
+                if pi in used_prt_idx:
+                    continue
+                if "1SH10" in pname.upper():
+                    used_prt_idx.add(pi)
+                    break
+
+    # 0-1) 진입면 순서 기반 표준 PF / M7 PLUG 1차 확정 (절대 캐비티/1SH10 덮어쓰지 않음!)
+    for gi, g in enumerate(external):
+        if g.is_mounting or gi in assigned_groups:
             continue
         std_det = _detect_entry_std_port(g, dims)
         if std_det is not None:
@@ -1880,7 +2352,7 @@ def bind_prt_cavities_to_groups(
                     used_prt_idx.add(pi)
                     break
 
-    # 1) .prt 가공홀 파일명 수량 제약 매칭 (최고점 우선 greedy, 관통 취부홀/확정 PF 제외)
+    # 1) .prt 가공홀 파일명 수량 제약 매칭 (최고점 우선 greedy, 관통 취부홀/확정 PF/1SH10 제외)
     if hole_files:
         sig_by_key = {k: (lbl, rngs, is_cav) for k, lbl, rngs, is_cav in CAVITY_DB}
         pairs: List[Tuple[float, int, int]] = []
@@ -1888,6 +2360,8 @@ def bind_prt_cavities_to_groups(
             if g.is_mounting or gi in assigned_groups:
                 continue
             dias = sorted(set(round(s.dia, 2) for s in g.segs), reverse=True)
+            tot_lg, _ = _group_total_len_and_core(g)
+            has_oring = _detect_face_oring(g, dims) is not None
             for pi, pname in enumerate(hole_files):
                 if pi in used_prt_idx:
                     continue
@@ -1897,10 +2371,13 @@ def bind_prt_cavities_to_groups(
                 if ent is None:
                     for sk, sv in sig_by_key.items():
                         if sk in norm_k or norm_k in sk:
+                            norm_k = sk
                             ent = sv
                             sun_ent = SUN_WINNER_DB.get(sk)
                             break
                 if ent is None:
+                    continue
+                if norm_k == "10W-2" and (tot_lg < 15.0 or has_oring):
                     continue
                 _, rngs, is_cav = ent
                 if (not is_cav) and len(dias) > 5:
@@ -1953,10 +2430,14 @@ def bind_prt_cavities_to_groups(
         if gi in assigned_groups or g.is_mounting:
             continue
         dias = sorted(set(round(s.dia, 2) for s in g.segs), reverse=True)
+        tot_lg, _ = _group_total_len_and_core(g)
+        has_oring = _detect_face_oring(g, dims) is not None
         best_sc = -1.0
         best_info = None
         for sk, lbl, rngs, is_cav in CAVITY_DB:
             if len(rngs) == 1:
+                continue
+            if sk == "10W-2" and (tot_lg < 15.0 or has_oring):
                 continue
             if (not is_cav) and len(dias) > 5:
                 continue
@@ -1974,6 +2455,9 @@ def bind_prt_cavities_to_groups(
             g.cavity_file = best_info[0]
             g.is_cavity = best_info[1]
 
+    # 2-5) 경사가공 3유형(A-1 얕은 오링홈, A-2 단독 외면, B 캐비티 내부) 통합 해석
+    _resolve_oblique_drills(groups, dims, cone_segs)
+
     # 3) 블라인드 볼트 탭 취부홀(TAP) 판별 — 미매칭 단일/챔퍼 홀 & 표준 미터 탭 드릴 직경
     tap_table = [
         (4, 3.2, 3.4), (5, 4.1, 4.3), (6, 4.9, 5.2), (8, 6.7, 7.0),
@@ -1986,12 +2470,44 @@ def bind_prt_cavities_to_groups(
     def _fmt_l(v: float) -> str:
         return f"{round(v):.0f}"
 
-    for g in external:
+    def _format_oblique_item(ob_grp: FeatureGroup) -> str:
+        ob_dia = max((s.dia for s in ob_grp.segs), default=0.0)
+        if ob_grp.oblique_entry_face and ob_grp.oblique_depth > 0.1:
+            ob_len = ob_grp.oblique_depth
+            ang_v = ob_grp.oblique_angle_deg
+        else:
+            ts_o = [float(np.dot(pt - ob_grp.anchor, ob_grp.axis)) for s in ob_grp.segs for pt in (s.p0, s.p1)]
+            ob_len = max(ts_o) - min(ts_o) if ts_o else 0.0
+            ang_v = math.degrees(math.acos(min(1.0, abs(float(ob_grp.axis[1])))))
+        ecc_s = ",편심" if ob_grp.oblique_eccentric else ""
+        return f"Ø{_fmt_d(ob_dia)}X{_fmt_l(ob_len)}L({round(ang_v):.0f}°{ecc_s})"
+
+    def _format_linked_obliques_prefix(ob_list: List[FeatureGroup]) -> str:
+        if not ob_list:
+            return ""
+        cnt_map: Dict[str, int] = defaultdict(int)
+        order_k: List[str] = []
+        for ob_grp in ob_list:
+            k = _format_oblique_item(ob_grp)
+            if k not in cnt_map:
+                order_k.append(k)
+            cnt_map[k] += 1
+        parts = [f"{cnt_map[k]}-{k}" if cnt_map[k] > 1 else k for k in order_k]
+        return ",".join(parts) + ",\n         "
+
+    # A-2로 승격된 단독 외면 경사포트 포함하여 외부 그룹 전체 작업지시서 생성
+    all_ext = [g for g in groups if g.entry_face != "INTERNAL"]
+    for g in all_ext:
+        # 유형 A-2: 외곽면 직접 진입 단독 경사포트
+        if any(s.is_oblique for s in g.segs):
+            g.work_spec = _format_oblique_item(g)
+            continue
+
         _, core_d = _group_total_len_and_core(g)
         tot_l = _smart_drill_depth(g, dims, cone_segs)
         dias = sorted(set(round(s.dia, 2) for s in g.segs), reverse=True)
 
-        if not g.is_mounting and not g.cavity_file and not g.thru and not g.bottom_oring and len(dias) == 1 and tot_l <= 35.0:
+        if not g.is_mounting and not g.cavity_file and not g.thru and not g.bottom_oring and not g.linked_obliques and len(dias) == 1 and tot_l <= 35.0:
             for m_sz, lo, hi in tap_table:
                 if lo <= core_d <= hi:
                     g.is_mounting = True
@@ -2001,35 +2517,32 @@ def bind_prt_cavities_to_groups(
             if g.is_mounting:
                 continue
 
-        # 실제 경사드릴(is_oblique=True) 연결 여부 확인 (직교 내부 홀 90° 오기재 차단, 병합 그룹 전체 길이 산출!)
-        linked_ob: Optional[FeatureGroup] = None
-        if g.is_cavity:
-            best_ob_d = 999.0
-            for ob in obliques:
-                if not ob.segs or not any(s.is_oblique for s in ob.segs):
-                    continue
-                for os0 in ob.segs:
-                    for s in g.segs:
-                        pa, pb = s.p0, os0.p0
-                        da, db = s.axis, os0.axis
-                        n_cr = np.cross(da, db)
-                        nn = float(np.linalg.norm(n_cr))
-                        if nn > 0.1:
-                            dist_sk = abs(float(np.dot(pb - pa, n_cr))) / nn
-                            mid_ob = 0.5 * (os0.p0 + os0.p1)
-                            d_end = min(float(np.linalg.norm(mid_ob - s.p0)), float(np.linalg.norm(mid_ob - s.p1)))
-                            if dist_sk <= min(s.r, os0.r) + 1.0 and d_end < best_ob_d and d_end < 35.0:
-                                best_ob_d = d_end
-                                linked_ob = ob
+        # 1SH10 (A16927) 전용 표기: Ø{core}X{THRU/L},A16927,PF1/4 (절대 LS+0.5L 금지!)
+        if g.is_1sh10:
+            len_str = "THRU" if g.thru else f"{_fmt_l(tot_l)}L"
+            g.work_spec = f"Ø{_fmt_d(core_d)}X{len_str},A16927,PF1/4"
+            continue
 
-        def _ob_prefix(ob_grp: FeatureGroup) -> str:
-            ts_o = [float(np.dot(pt - ob_grp.anchor, ob_grp.axis)) for s in ob_grp.segs for pt in (s.p0, s.p1)]
-            ob_len = max(ts_o) - min(ts_o) if ts_o else 0.0
-            ob_dia = max((s.dia for s in ob_grp.segs), default=0.0)
-            ang_v = math.degrees(math.acos(min(1.0, abs(float(ob_grp.axis[1])))))
-            return f"Ø{_fmt_d(ob_dia)}X{_fmt_l(ob_len)}L({ang_v:.0f}°),\n         "
+        # 유형 A-1: 얕은 면 오링홈 + 경사드릴 진입
+        face_or_a1 = _detect_face_oring(g, dims) if g.linked_obliques else None
+        if g.linked_obliques and not g.is_cavity and (face_or_a1 is not None or (not g.thru and tot_l <= 4.5)):
+            ob_s = _format_oblique_item(g.linked_obliques[0])
+            if face_or_a1 is not None:
+                p_nm, d_out, dep_or = face_or_a1
+                dep_s = f"{dep_or:.1f}".rstrip("0").rstrip(".")
+                g.work_spec = f"{ob_s},{p_nm}(Ø{_fmt_d(d_out)}X{dep_s}L)"
+            else:
+                g.work_spec = ob_s
+            continue
 
-        len_str = "THRU" if g.thru else f"{_fmt_l(tot_l)}L"
+        # 일반 캐비티 반대면에 표준 PF/M7 PLUG 포트가 동축 관통된 경우 (예: CAV-3C + GA/GB PF1/4)
+        split_cav = _cavity_split_vs_opposite_port(g, dims, cone_segs)
+        if split_cav is not None:
+            cav_core_d, cav_depth, _, _, _ = split_cav
+            core_d = cav_core_d
+            len_str = f"{_fmt_l(cav_depth)}L"
+        else:
+            len_str = "THRU" if g.thru else f"{_fmt_l(tot_l)}L"
         if g.cavity_file:
             sun_ent = SUN_WINNER_DB.get(_normalize_cav_key(g.cavity_file))
             if g.is_cavity and sun_ent is not None:
@@ -2040,8 +2553,8 @@ def bind_prt_cavities_to_groups(
                     spec = f"Ø{_fmt_d(core_d)}X{len_str},{disp_cav}{ls_tag}"
                 else:
                     spec = f"Ø{_fmt_d(core_d)}X{len_str},{disp_cav}"
-                if linked_ob is not None:
-                    spec = _ob_prefix(linked_ob) + spec
+                if g.linked_obliques:
+                    spec = _format_linked_obliques_prefix(g.linked_obliques) + spec
             else:
                 ls_depth, outer_cb = _measure_cavity_ls(g, dims)
                 if g.is_cavity:
@@ -2052,8 +2565,8 @@ def bind_prt_cavities_to_groups(
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}(LS+{_fmt_ls_val(ls_depth)}L)"
                     else:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}"
-                    if linked_ob is not None:
-                        spec = _ob_prefix(linked_ob) + spec
+                    if g.linked_obliques:
+                        spec = _format_linked_obliques_prefix(g.linked_obliques) + spec
                 else:
                     if "M7 PLUG" in g.cavity_file and ls_depth is not None and ls_depth >= 1.5:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}(CB)"
@@ -2061,6 +2574,8 @@ def bind_prt_cavities_to_groups(
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},PF1/8(CBX{_fmt_ls_val(ls_depth)}L)"
                     else:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}"
+                    if g.linked_obliques:
+                        spec = _format_linked_obliques_prefix(g.linked_obliques) + spec
         elif len(dias) == 2 and g.thru:
             cb_seg = max(g.segs, key=lambda s: s.dia)
             in_seg = min(g.segs, key=lambda s: s.dia)
@@ -2352,6 +2867,8 @@ def _ocr_engraving_cluster(
                     sc_v = float(char_scores_list[ci][char_idx[ch]])
                     if ch == "1" and "I" in char_idx:
                         sc_v = max(sc_v, float(char_scores_list[ci][char_idx["I"]]))
+                    elif ch == "3" and "S" in char_idx:
+                        sc_v = max(sc_v, 0.92 * float(char_scores_list[ci][char_idx["S"]]))
                     f_sum += sc_v
                 f_raw = f_sum / n_ch
                 f_adj = f_raw + len_bonus + 0.08
@@ -2519,6 +3036,19 @@ def assign_port_names(
     face_port_names: Dict[Tuple[str, int], str] = {}
     engraved_on_face: set = set()
     font3d_pool: List[str] = list(prt_meta.get("font3d_texts", []))
+    # 대칭 포트명 자동 보강 (예: B3만 추출됐을 때 A3 후보 추가 -> OCR AS->A3 오인식 방지)
+    _sym_pairs = [
+        ("A1", "B1"), ("A2", "B2"), ("A3", "B3"), ("A4", "B4"),
+        ("P1", "P2"), ("GA", "GB"), ("C1", "C2"), ("V1", "V2"),
+    ]
+    _pool_set = set(font3d_pool)
+    for _pa, _pb in _sym_pairs:
+        if _pa in _pool_set and _pb not in _pool_set:
+            font3d_pool.append(_pb)
+            _pool_set.add(_pb)
+        elif _pb in _pool_set and _pa not in _pool_set:
+            font3d_pool.append(_pa)
+            _pool_set.add(_pa)
     glyph_chars, glyph_mat = _build_glyph_templates()
 
     # 1) 면별 각인 군집화 (4.5 mm 이내 연결 요소)
@@ -2817,14 +3347,14 @@ def _select_smart_hidden_groups(
             continue
         mid = _group_mid_3d(g)
 
-        # 경사드릴(비경사 내부 분할 조각은 제외)
-        if g.entry_face == "INTERNAL":
-            if not any(s.is_oblique for s in g.segs):
-                continue
+        # 경사드릴(A-2 승격 단독 경사포트 포함, 비경사 내부 분할 조각은 제외)
+        if any(s.is_oblique for s in g.segs):
             for pair in axis_pairs:
                 if abs(float(np.dot(g.axis, vnorms[pair[0]]))) < 0.15:
                     vn, _, _ = _nearest_view_in_pair(mid, pair)
                     selected[vn].add(id(g))
+            continue
+        if g.entry_face == "INTERNAL":
             continue
 
         # 카트리지 캐비티(중요부): 직교 2개 축쌍에서 각각 가까운 투상도
@@ -3042,6 +3572,24 @@ def build_2d_dxf(
                 loc_d = min(x[2] for x in local_segs)
                 return f"Ø{_fd(loc_d)}X{round(loc_l):.0f}L,{pt_label}"
             return pt_label
+
+        # 1SH10 또는 일반 캐비티 반대면에 표준 PF/M7 PLUG 포트가 있는 양면 관통홀 (예: 41018 P1, 41062 G1~G8, 41017 GA/GB)
+        if g.is_1sh10 or g.is_cavity:
+            opp_std = _detect_entry_std_port_on_face(g, fn, dims, max_depth=22.0)
+            if opp_std is not None:
+                if g.is_1sh10:
+                    _, core_d_o = _group_total_len_and_core(g)
+                    tot_l_o = _smart_drill_depth(g, dims, cone_segs)
+                    len_s_o = "THRU" if g.thru else f"{round(tot_l_o):.0f}L"
+                    return f"Ø{_fd(core_d_o)}X{len_s_o},{opp_std[1]}"
+                split_opp = _cavity_split_vs_opposite_port(g, dims, cone_segs)
+                if split_opp is not None:
+                    _, _, opp_d_o, opp_l_o, opp_lbl_o = split_opp
+                    return f"Ø{_fd(opp_d_o)}X{round(opp_l_o):.0f}L,{opp_lbl_o}"
+                _, core_d_o = _group_total_len_and_core(g)
+                tot_l_o = _smart_drill_depth(g, dims, cone_segs)
+                len_s_o = "THRU" if g.thru else f"{round(tot_l_o):.0f}L"
+                return f"Ø{_fd(core_d_o)}X{len_s_o},{opp_std[1]}"
 
         # 진입부 스팟페이스/카운터보어 (예: BACK B1: Ø32×2.7L + Ø18XTHRU)
         if len(segs_d) >= 2 and segs_d[0][0] <= 0.15 and segs_d[0][2] > segs_d[1][2] + 2.0:
@@ -4281,6 +4829,265 @@ def build_2d_dxf(
                     _add_callout_leader(cx_h, cy_h, r_out, knee_x, y_c, exit_side, mkey, dim_txt_h)
                     n_leaders += 1
 
+    # =========================================================================
+    # 2-5단계: 1SH10 시작 깊이 직선치수(DIMLINEAR) & 경사가공 각도치수(DIMANGULAR)
+    # =========================================================================
+    def _style_lin_dim_block(dim_obj, val_txt: str):
+        bname = dim_obj.dimension.dxf.get("geometry", "")
+        if not bname or bname not in doc.blocks:
+            return
+        blk_d = doc.blocks.get(bname)
+        for be in blk_d:
+            bt = be.dxftype()
+            if bt in ("LINE", "SOLID", "ARC"):
+                be.dxf.color = 1
+            elif bt == "MTEXT":
+                be.dxf.color = 2
+                be.dxf.rotation = 0.0
+                be.dxf.char_height = dim_txt_h
+                be.dxf.style = "Standard"
+                be.text = f"\\A1;{val_txt}"
+            elif bt == "TEXT":
+                be.dxf.color = 2
+                be.dxf.rotation = 0.0
+                be.dxf.height = dim_txt_h
+                be.dxf.style = "Standard"
+                be.dxf.text = val_txt
+
+    def _style_ang_dim_block(dim_obj, val_txt: str):
+        bname = dim_obj.dimension.dxf.get("geometry", "")
+        if not bname or bname not in doc.blocks:
+            return
+        blk_d = doc.blocks.get(bname)
+        for be in blk_d:
+            bt = be.dxftype()
+            if bt in ("LINE", "ARC", "SOLID"):
+                be.dxf.color = 1
+            elif bt == "MTEXT":
+                be.dxf.color = 2
+                be.dxf.rotation = 0.0
+                be.dxf.char_height = dim_txt_h
+                be.dxf.style = "Standard"
+                be.text = f"\\A1;{val_txt}"
+            elif bt == "TEXT":
+                be.dxf.color = 2
+                be.dxf.rotation = 0.0
+                be.dxf.height = dim_txt_h
+                be.dxf.style = "Standard"
+                be.dxf.text = val_txt
+
+    lin_ang_override = dict(ord_override)
+    lin_ang_override["dimasz"] = max(2.0, round(0.50 * dim_txt_h, 2))
+    lin_ang_override["dimexo"] = 1.0
+    lin_ang_override["dimexe"] = 1.2
+    lin_ang_override["dimtih"] = 1
+    lin_ang_override["dimtoh"] = 1
+
+    # (A) 1SH10 시작 깊이 직선 치수 (동일 진입면·깊이·축 중복 시 대표 1곳만 표기)
+    sh10_in_norm = {
+        "LEFT":   np.array([1.0,  0.0,  0.0]),
+        "RIGHT":  np.array([-1.0, 0.0,  0.0]),
+        "TOP":    np.array([0.0,  1.0,  0.0]),
+        "BOTTOM": np.array([0.0, -1.0,  0.0]),
+        "FRONT":  np.array([0.0,  0.0,  1.0]),
+        "BACK":   np.array([0.0,  0.0, -1.0]),
+    }
+    view_pref_sh = ["FRONT", "LEFT", "RIGHT", "TOP", "BOTTOM", "BACK"]
+    sh10_done = set()
+    n_sh10_dims = 0
+    for g in groups:
+        if not g.is_1sh10 or g.sh10_start_depth < 1.0:
+            continue
+        ax_k = tuple(round(abs(float(x)), 1) for x in g.axis)
+        dedup_k = (g.entry_face, round(g.sh10_start_depth, 1), ax_k)
+        if dedup_k in sh10_done:
+            continue
+        target_vn = None
+        if smart_hidden is not None:
+            for vn_c in view_pref_sh:
+                if id(g) in smart_hidden[vn_c] and abs(float(np.dot(g.axis, view_normal_axis(vn_c)))) < 0.1:
+                    target_vn = vn_c
+                    break
+        if target_vn is None:
+            # 가장 가까운 측면 뷰 폴백
+            best_c = (9999.0, None)
+            for vn_c in view_pref_sh:
+                if abs(float(np.dot(g.axis, view_normal_axis(vn_c)))) < 0.1:
+                    dv_c = _depth_from_face_3d(g.anchor, vn_c, dims)
+                    if dv_c < best_c[0]:
+                        best_c = (dv_c, vn_c)
+            target_vn = best_c[1]
+        if target_vn is None:
+            continue
+        sh10_done.add(dedup_k)
+        vx0_s, vy0_s = pos[target_vn]
+        vw_s, vh_s = view_size(target_vn, dims)
+        p_outer = g.anchor
+        p_step = g.anchor + sh10_in_norm[g.entry_face] * g.sh10_start_depth
+        o2 = project_to_view(target_vn, p_outer, dims)
+        s2 = project_to_view(target_vn, p_step, dims)
+        x1, y1 = vx0_s + o2[0], vy0_s + o2[1]
+        x2, y2 = vx0_s + s2[0], vy0_s + s2[1]
+        val_txt = _fmt_ord(g.sh10_start_depth)
+        if abs(x2 - x1) >= abs(y2 - y1):
+            off_d = max(10.0, 2.0 * dim_txt_h)
+            # 블록 내부로 배치해 상단 X 누진치수와 겹침 방지
+            if (y1 - vy0_s) >= off_d + 4.0:
+                base_y = y1 - off_d
+            else:
+                base_y = y1 + off_d
+            dim_l = msp.add_linear_dim(
+                base=(0.5 * (x1 + x2), base_y),
+                p1=(x1, y1),
+                p2=(x2, y2),
+                angle=0.0,
+                dimstyle=dimstyle_name,
+                override=lin_ang_override,
+                dxfattribs={"layer": "DIM"},
+            )
+        else:
+            off_d = max(10.0, 2.0 * dim_txt_h)
+            if (vx0_s + vw_s - x1) >= off_d + 4.0:
+                base_x = x1 + off_d
+            else:
+                base_x = x1 - off_d
+            dim_l = msp.add_linear_dim(
+                base=(base_x, 0.5 * (y1 + y2)),
+                p1=(x1, y1),
+                p2=(x2, y2),
+                angle=90.0,
+                dimstyle=dimstyle_name,
+                override=lin_ang_override,
+                dxfattribs={"layer": "DIM"},
+            )
+        dim_l.render()
+        _style_lin_dim_block(dim_l, val_txt)
+        n_sh10_dims += 1
+
+    # (B) 경사가공 각도 치수 (add_angular_dim_3p 로 항상 예각 보장 + 외곽선 바깥 맞꼭지각 배치)
+    ob_ang_cands: List[Tuple[str, FeatureGroup]] = []
+    for ob in groups:
+        if not any(s.is_oblique for s in ob.segs):
+            continue
+        if not ob.oblique_entry_face or ob.oblique_face_pt is None:
+            continue
+        if not (5.0 <= ob.oblique_angle_deg <= 85.0):
+            continue
+        # 진각이 보이는 대표 측면 뷰 1곳 선택
+        cands_v = [vn_c for vn_c in view_pref_sh if abs(float(np.dot(ob.axis, view_normal_axis(vn_c)))) < 0.15]
+        if not cands_v:
+            continue
+        chosen_vn = None
+        if smart_hidden is not None:
+            for vn_c in cands_v:
+                if id(ob) in smart_hidden[vn_c]:
+                    chosen_vn = vn_c
+                    break
+        if chosen_vn is None:
+            chosen_vn = min(cands_v, key=lambda vn_c: _depth_from_face_3d(ob.oblique_face_pt, vn_c, dims))
+        ob_ang_cands.append((chosen_vn, ob))
+
+    ang_count_by_view: Dict[str, int] = defaultdict(int)
+    for vn_c, _ in ob_ang_cands:
+        ang_count_by_view[vn_c] += 1
+
+    ang_done = set()
+    placed_ang_by_view: Dict[str, List[Tuple[float, float, float]]] = defaultdict(list)
+    n_ang_dims = 0
+    for vn_c, ob in ob_ang_cands:
+        vx0_a, vy0_a = pos[vn_c]
+        pf2 = project_to_view(vn_c, ob.oblique_face_pt, dims)
+        Vx, Vy = vx0_a + pf2[0], vy0_a + pf2[1]
+        ang_int = round(ob.oblique_angle_deg)
+        dk = (vn_c, round(Vx, 1), round(Vy, 1), ang_int)
+        if dk in ang_done:
+            continue
+        ang_done.add(dk)
+
+        # 블록 내부 방향 벡터 u_drill (oblique_face_pt -> 먼 쪽 끝점)
+        p_ref_o, t_cyl_lo, t_cyl_hi, _, _, _, _ = _oblique_axis_extents(ob, cone_segs)
+        p_lo_o = p_ref_o + t_cyl_lo * ob.axis
+        p_hi_o = p_ref_o + t_cyl_hi * ob.axis
+        p_far_o = p_lo_o if np.linalg.norm(p_lo_o - ob.oblique_face_pt) >= np.linalg.norm(p_hi_o - ob.oblique_face_pt) else p_hi_o
+        far2 = project_to_view(vn_c, p_far_o, dims)
+        dx_d, dy_d = (vx0_a + far2[0]) - Vx, (vy0_a + far2[1]) - Vy
+        dl_d = math.hypot(dx_d, dy_d)
+        if dl_d < 1e-4:
+            continue
+        u_drill = np.array([dx_d / dl_d, dy_d / dl_d], dtype=np.float64)
+
+        # 진입 외곽면 변 접선 단위벡터 u_edge를 3D 외적(뷰 법선 × 진입면 법선)으로 정확히 계산!
+        edge_dir_3d = np.cross(VIEW_OUT_NORMAL[vn_c], VIEW_OUT_NORMAL[ob.oblique_entry_face])
+        en3 = float(np.linalg.norm(edge_dir_3d))
+        if en3 < 1e-4:
+            continue
+        e0_2 = project_to_view(vn_c, ob.oblique_face_pt, dims)
+        e1_2 = project_to_view(vn_c, ob.oblique_face_pt + edge_dir_3d, dims)
+        te_x, te_y = e1_2[0] - e0_2[0], e1_2[1] - e0_2[1]
+        ten = math.hypot(te_x, te_y)
+        if ten < 1e-4:
+            continue
+        t1 = np.array([te_x / ten, te_y / ten], dtype=np.float64)
+        t2 = -t1
+        u_edge = t1 if float(np.dot(t1, u_drill)) >= float(np.dot(t2, u_drill)) else t2
+
+        # 외곽선 바깥쪽 맞꼭지각 방향 (-u_edge, -u_drill)
+        bis = -u_edge - u_drill
+        bn = float(np.linalg.norm(bis))
+        if bn < 1e-4:
+            continue
+        bis /= bn
+
+        R_arc = max(10.5, 2.2 * dim_txt_h)
+        for _ in range(8):
+            bx_t = Vx + R_arc * bis[0]
+            by_t = Vy + R_arc * bis[1]
+            if all(math.hypot(bx_t - px, by_t - py) >= max(9.0, 2.0 * dim_txt_h) for px, py, _ in placed_ang_by_view[vn_c]):
+                break
+            R_arc += 1.6 * dim_txt_h
+        placed_ang_by_view[vn_c].append((Vx + R_arc * bis[0], Vy + R_arc * bis[1], R_arc))
+
+        # 하단 외곽선 바깥으로 각도치수가 내려가면 작업지시서를 자동으로 아래로 이격!
+        if vn_c in ("LEFT", "RIGHT", "BACK") and (Vy + R_arc * bis[1]) < vy0_a - 2.0:
+            need_bot_off = (vy0_a - (Vy + R_arc * bis[1])) + 1.4 * dim_txt_h
+            bot_x_offset_by_view[vn_c] = max(bot_x_offset_by_view[vn_c], need_bot_off)
+
+        ext_len = R_arc + 4.0
+        p1_a = np.array([Vx, Vy]) - ext_len * u_edge
+        p2_a = np.array([Vx, Vy]) - ext_len * u_drill
+
+        # 포트명 부기 조건: 동일 뷰 경사드릴 >= 3개 또는 인접(dist < 22mm)
+        need_port = ang_count_by_view[vn_c] >= 3
+        if not need_port:
+            for vn_o, ob_o in ob_ang_cands:
+                if vn_o == vn_c and ob_o is not ob:
+                    op2 = project_to_view(vn_c, ob_o.oblique_face_pt, dims)
+                    if math.hypot((vx0_a + op2[0]) - Vx, (vy0_a + op2[1]) - Vy) < 22.0:
+                        need_port = True
+                        break
+        txt_ang = f"{ang_int}°"
+        if need_port:
+            p_own = ob.parent_group if ob.parent_group is not None else ob
+            p_lbl = _group_port_label(p_own.entry_face, p_own)
+            if p_lbl and not p_lbl.startswith("OB"):
+                txt_ang = f"{ang_int}°({p_lbl})"
+
+        # add_angular_dim_3p는 항상 짧은 예각 원호로 작도
+        ang_ov = dict(lin_ang_override)
+        ang_ov["dimtad"] = 0
+        dim_a = msp.add_angular_dim_3p(
+            base=(Vx + R_arc * bis[0], Vy + R_arc * bis[1]),
+            center=(Vx, Vy),
+            p1=(float(p1_a[0]), float(p1_a[1])),
+            p2=(float(p2_a[0]), float(p2_a[1])),
+            dimstyle=dimstyle_name,
+            override=ang_ov,
+            dxfattribs={"layer": "DIM"},
+        )
+        dim_a.render()
+        _style_ang_dim_block(dim_a, txt_ang)
+        n_ang_dims += 1
+
     today = datetime.date.today().strftime("%Y.%m.%d")
 
     # =========================================================================
@@ -4359,7 +5166,7 @@ def build_2d_dxf(
     out_dxf.parent.mkdir(parents=True, exist_ok=True)
     doc.saveas(str(out_dxf))
     tpl_info = f"템플릿 {template_path.name} (scale {tpl_scale:.2f})" if use_tpl else f"자체 도곽 {sheet_name}"
-    print(f"[DXF OK] {out_dxf} ({out_dxf.stat().st_size:,} bytes | {tpl_info} | 은선={hidden_mode} | 생략={skipped_opp}건 | 원뿔={n_cone_drawn} | 각인={n_eng_drawn}선분 | 누진치수={n_ord_dims}개 | 지시선={n_leaders}개 | 치수글자={dim_txt_h:.1f})")
+    print(f"[DXF OK] {out_dxf} ({out_dxf.stat().st_size:,} bytes | {tpl_info} | 은선={hidden_mode} | 생략={skipped_opp}건 | 원뿔={n_cone_drawn} | 각인={n_eng_drawn}선분 | 누진치수={n_ord_dims}개 | 지시선={n_leaders}개 | 1SH10치수={n_sh10_dims}개 | 각도치수={n_ang_dims}개 | 치수글자={dim_txt_h:.1f})")
     return doc
 
 
@@ -4608,14 +5415,24 @@ def resolve_step_from_input(inp: Path, force_creo: bool = False) -> Path:
         return inp
     # .prt 또는 .prt.1 처리
     stem_base = re.sub(r"\.prt(\.\d+)?$", "", inp.name, flags=re.I)
+    had_existing_stp = False
     if not force_creo:
         for cand in [inp.parent / f"{stem_base}.stp", inp.parent / f"{stem_base}_assy.stp", inp.parent / f"{stem_base}.step"]:
             if cand.exists():
+                if inp.stat().st_mtime > cand.stat().st_mtime + 2.0:
+                    print(f"[INFO] PRT({inp.name})가 기존 STEP({cand.name})보다 최신입니다 — Creo로 최신 STEP 자동 추출...")
+                    had_existing_stp = True
+                    break
                 print(f"[INFO] PRT와 대응되는 기존 STEP 자동 사용: {cand.name}")
                 return cand
+    else:
+        for cand in [inp.parent / f"{stem_base}.stp", inp.parent / f"{stem_base}_assy.stp", inp.parent / f"{stem_base}.step"]:
+            if cand.exists():
+                had_existing_stp = True
+                break
     if not Path(CREO_BAT).exists():
         raise FileNotFoundError(f"대응 STEP이 없으며 Creo 실행 파일을 찾을 수 없습니다: {CREO_BAT}")
-    # ASCII 스테이징에서 Creo 7.0으로 STEP 내보내기
+    # ASCII 스테이징에서 Creo 7.0으로 STEP 내보내기 (종료 확인 대화상자 비블로킹 처리)
     STAGE_PRT.mkdir(parents=True, exist_ok=True)
     s_prt = STAGE_PRT / "model.prt.1"
     s_stp = STAGE_PRT / "model.stp"
@@ -4637,9 +5454,61 @@ def resolve_step_from_input(inp: Path, force_creo: bool = False) -> Path:
 ~ Activate `Message Dialog: Warning` `OK`
 """
     (STAGE_PRT / "export.txt").write_text(trail, encoding="utf-8")
-    subprocess.run([CREO_BAT, "-g:no_graphics", "-i:rpc_input", "export.txt"], cwd=str(STAGE_PRT), timeout=180)
-    if not s_stp.exists():
+    proc = subprocess.Popen(
+        [CREO_BAT, "-g:no_graphics", "-i:rpc_input", "export.txt"],
+        cwd=str(STAGE_PRT),
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    last_sz = -1
+    stable_cnt = 0
+    done_ok = False
+    deadline = time.time() + 120.0
+    while time.time() < deadline:
+        if s_stp.exists():
+            sz = s_stp.stat().st_size
+            if sz > 10000:
+                if sz == last_sz:
+                    stable_cnt += 1
+                else:
+                    stable_cnt = 0
+                    last_sz = sz
+                if stable_cnt >= 2:
+                    try:
+                        with s_stp.open("rb") as fh:
+                            fh.seek(max(0, sz - 512))
+                            tail = fh.read()
+                        if b"END-ISO-10303-21;" in tail:
+                            done_ok = True
+                            break
+                    except Exception:
+                        pass
+        if proc.poll() is not None and s_stp.exists() and s_stp.stat().st_size > 10000:
+            done_ok = True
+            break
+        if proc.poll() is not None and not s_stp.exists():
+            break
+        time.sleep(1.0)
+
+    # 자발 종료 3초 대기 후, 종료 확인 대화상자에 멈춘 경우 해당 PID 트리만 안전 종료
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=3.0)
+        except subprocess.TimeoutExpired:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+    if not done_ok or not s_stp.exists():
         raise RuntimeError("Creo PRT -> STEP 자동 추출에 실패했습니다. Creo에서 직접 STEP으로 저장 후 실행하세요.")
+    if had_existing_stp:
+        # 기존 구버전 STEP 원본 보호: 스테이징 사본 반환
+        out_stp = STAGE_PRT / f"{stem_base}_latest.stp"
+        shutil.copy2(s_stp, out_stp)
+        print(f"[INFO] 기존 STEP 원본 보호를 위해 최신 추출본 사용: {out_stp}")
+        return out_stp
     out_stp = inp.parent / f"{stem_base}.stp"
     shutil.copy2(s_stp, out_stp)
     return out_stp
