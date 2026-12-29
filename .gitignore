@@ -1,0 +1,10 @@
+__pycache__/
+*.py[cod]
+desktop.ini
+*.dxf
+*.dwg
+*.png
+*.stp
+*.step
+*.prt
+*.prt.*
