@@ -4463,6 +4463,74 @@ def build_2d_dxf(
         id(tr): _find_coaxial_group(tr.center + 0.5 * (tr.t0 + tr.t1) * tr.axis, tr.axis) for tr in torus_segs
     }
 
+    # 블라인드 홀 중 교차 유로에 의해 STEP에서 118° 원뿔 날끝이 잘린 경우 보완용 3D 팁 좌표 사전 산출
+    synth_tip_by_gid: Dict[int, Tuple[np.ndarray, np.ndarray, np.ndarray, float]] = {}
+    for g in groups:
+        if g.entry_face == "INTERNAL" or g.thru or g.is_mounting or g.is_1sh10 or not g.segs:
+            continue
+        if any(s.is_oblique for s in g.segs):
+            continue
+        deepest = max(
+            ((max(_depth_from_face_3d(s.p0, g.entry_face, dims), _depth_from_face_3d(s.p1, g.entry_face, dims)), s.r)
+             for s in g.segs),
+            key=lambda x: x[0],
+        )
+        d_max, r_core = deepest[0], deepest[1]
+        if d_max < 5.0 or r_core < 1.0:
+            continue
+        # 이미 STEP에 118° 원뿔 날끝이 있으면 중복 보완 금지
+        has_tip_cone = False
+        for cn in cone_segs:
+            if cone_to_group.get(id(cn)) is not g:
+                continue
+            if 45.0 <= cn.semi_deg <= 70.0 and min(cn.r0, cn.r1) <= 0.35:
+                dc0 = _depth_from_face_3d(cn.p0, g.entry_face, dims)
+                dc1 = _depth_from_face_3d(cn.p1, g.entry_face, dims)
+                if min(dc0, dc1) >= d_max - 0.8:
+                    has_tip_cone = True
+                    break
+        if has_tip_cone:
+            continue
+        in_dir = -VIEW_OUT_NORMAL[g.entry_face]
+        ax_g = int(np.argmax(np.abs(in_dir)))
+        dim_ax = float(dims[ax_g])
+        tip_h = r_core / math.tan(math.radians(59.0))
+        d_sh: Optional[float] = None
+        d_tip: Optional[float] = None
+        # PRT 원본 BBox(has_118=True) 우선 참조
+        best_prt_tip = 0.0
+        for lo_b, hi_b, ax_f, dia_b, h118 in prt_hole_bboxes_uvw:
+            if not h118 or ax_f != ax_g or abs(dia_b - 2.0 * r_core) > 0.6:
+                continue
+            mid_b = 0.5 * (lo_b + hi_b)
+            diff_b = mid_b - g.anchor
+            diff_b[ax_g] = 0.0
+            if float(np.linalg.norm(diff_b)) > 1.2:
+                continue
+            sp_lo, sp_hi = float(lo_b[ax_g]), float(hi_b[ax_g])
+            cl_lo, cl_hi = max(0.0, sp_lo), min(dim_ax, sp_hi)
+            if g.entry_face in ("LEFT", "TOP", "FRONT"):
+                if sp_lo > 1.5:
+                    continue
+                cand_tip = cl_hi
+            else:
+                if sp_hi < dim_ax - 1.5:
+                    continue
+                cand_tip = dim_ax - cl_lo
+            if cand_tip <= dim_ax - 0.3 and cand_tip > best_prt_tip:
+                best_prt_tip = cand_tip
+        if best_prt_tip > d_max + 0.3:
+            d_tip = best_prt_tip
+            d_sh = max(0.5, d_tip - tip_h)
+        elif d_max + tip_h <= dim_ax - 0.5:
+            d_sh = d_max
+            d_tip = d_max + tip_h
+        if d_sh is not None and d_tip is not None and d_tip > d_sh + 0.2:
+            p_max_3d = g.anchor + d_max * in_dir
+            p_sh_3d = g.anchor + d_sh * in_dir
+            p_tip_3d = g.anchor + d_tip * in_dir
+            synth_tip_by_gid[id(g)] = (p_max_3d, p_sh_3d, p_tip_3d, r_core)
+
     # 각 면별 작업지시서 문구 사전 계산 (실측 문자폭·박스 크기·LAYOUT 자동 스케일 계산용)
     def _group_port_label(fn: str, g: FeatureGroup) -> str:
         return face_port_names.get((fn, id(g))) or g.port_name or g.fid
@@ -4665,7 +4733,7 @@ def build_2d_dxf(
         _, right_txt_h = _measure_mtext_mm(work_lines_by_face["RIGHT"], h_mm=work_txt_h)
         _, back_txt_h = _measure_mtext_mm(work_lines_by_face["BACK"], h_mm=work_txt_h)
 
-        gap = round(max(44.0 * sc_ui + 16.0, 0.58 * max(W, H, D)), 1)
+        gap = round(max(46.0 * sc_ui + 12.0, 0.38 * max(W, H, D)), 1)
         gap_top = max(gap, front_box_h + 34.0 * sc_ui if front_box_h > 0 else gap)
         gap_bot = max(gap, max(left_txt_h, right_txt_h, back_txt_h) + 42.0 * sc_ui)
         left_dim_m = round(38.0 * sc_ui, 1)
@@ -4678,11 +4746,11 @@ def build_2d_dxf(
         if use_tpl:
             avail_w = (TPL_INNER["x1"] - TPL_INNER["x0"]) - 36.0
             avail_h = (TPL_INNER["y1"] - TPL_INNER["y0"]) - 36.0
-            req_sc_w = views_total_w / (avail_w * 0.84)
-            req_sc_h = views_total_h / (avail_h * 0.84)
+            req_sc_w = views_total_w / (avail_w * 0.90)
+            req_sc_h = views_total_h / (avail_h * 0.90)
             # 우하단 표제란 상단과 RIGHT/BACK 하단 작업지시서 회피를 위한 최소 스케일 여유 반영
             need_tb_h = (max(right_txt_h, back_txt_h) + 18.0 * sc_ui) - (D + gap_bot)
-            req_sc_tb = (views_total_h + need_tb_h) / (avail_h * 0.84) if need_tb_h > 0 else 0.0
+            req_sc_tb = (views_total_h + need_tb_h) / (avail_h * 0.90) if need_tb_h > 0 else 0.0
             tpl_scale = round(max(0.35, min(3.5, max(req_sc_w, req_sc_h, req_sc_tb))), 3)
 
     if use_tpl:
@@ -5296,6 +5364,29 @@ def build_2d_dxf(
                     pt_s = p_ref2 + (t_sum / cnt_s) * u_ref
                     _add_das_clipped(vx0 + pt_s[0] - max_r * n_ref[0], vy0 + pt_s[1] - max_r * n_ref[1],
                                      vx0 + pt_s[0] + max_r * n_ref[0], vy0 + pt_s[1] + max_r * n_ref[1])
+                # 118° 드릴 날끝 보완 (교차 유로에 의해 STEP에서 날끝 원뿔이 절단된 블라인드 홀)
+                st_tip = synth_tip_by_gid.get(id(g))
+                if st_tip is not None:
+                    p_mx3, p_sh3, p_tp3, r_c = st_tip
+                    mx2 = np.array(project_to_view(vname, p_mx3, dims))
+                    sh2 = np.array(project_to_view(vname, p_sh3, dims))
+                    tp2 = np.array(project_to_view(vname, p_tp3, dims))
+                    vt = tp2 - sh2
+                    lt = float(np.linalg.norm(vt))
+                    if lt > 0.2:
+                        ut = vt / lt
+                        nt = np.array([-ut[1], ut[0]])
+                        # PRT 깊이가 STEP보다 더 깊으면 코어 원통 은선도 어깨(sh2)까지 연장
+                        if float(np.dot(sh2 - mx2, ut)) > 0.3:
+                            for sgn in (-1.0, 1.0):
+                                pa = mx2 + sgn * r_c * nt
+                                pb = sh2 + sgn * r_c * nt
+                                _add_das_clipped(vx0 + pa[0], vy0 + pa[1], vx0 + pb[0], vy0 + pb[1])
+                            _add_das_clipped(vx0 + sh2[0] - r_c * nt[0], vy0 + sh2[1] - r_c * nt[1],
+                                             vx0 + sh2[0] + r_c * nt[0], vy0 + sh2[1] + r_c * nt[1])
+                        for sgn in (-1.0, 1.0):
+                            pa = sh2 + sgn * r_c * nt
+                            _add_das_clipped(vx0 + pa[0], vy0 + pa[1], vx0 + tp2[0], vy0 + tp2[1])
         else:
             for c in cyls:
                 g_own = cyl_to_group.get(id(c))
@@ -5359,6 +5450,12 @@ def build_2d_dxf(
                 tb = float(np.dot(sb2 - p_ref2, u2))
                 t_min = min(t_min, ta, tb)
                 t_max = max(t_max, ta, tb)
+            st_tip_c = synth_tip_by_gid.get(id(g))
+            if st_tip_c is not None:
+                tp2_c = np.array(project_to_view(vname, st_tip_c[2], dims))
+                tt_c = float(np.dot(tp2_c - p_ref2, u2))
+                t_min = min(t_min, tt_c)
+                t_max = max(t_max, tt_c)
             if t_max - t_min < 0.1:
                 continue
             ca = p_ref2 + (t_min - 3.0) * u2
