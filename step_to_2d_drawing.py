@@ -29,6 +29,7 @@ import struct
 import subprocess
 import sys
 import time
+import winreg
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -220,6 +221,7 @@ class FeatureGroup:
     is_mounting: bool = False
     mount_kind: str = ""  # "HOLE" | "TAP" | ""
     model_tree_name: str = ""
+    annotation_name: str = ""
     work_spec: str = ""
     is_1sh10: bool = False
     sh10_start_depth: float = 0.0
@@ -1326,39 +1328,89 @@ def _load_sun_winner_cavity_db() -> Tuple[Dict[str, Dict], Dict[str, str]]:
     return sun_db, alias_map
 
 
-SUN_WINNER_DB, SUN_ALIAS_MAP = _load_sun_winner_cavity_db()
+def _load_limsco_cavity_port_db() -> Dict:
+    """limsco_cavity_port_db.json (2022~2026 5개년 발주도면 학습 DB) 로드."""
+    db_path = Path(__file__).with_name("limsco_cavity_port_db.json")
+    if not db_path.exists():
+        return {}
+    try:
+        return json.loads(db_path.read_text(encoding="utf-8"))
+    except Exception as ex:
+        print(f"[WARN] limsco_cavity_port_db.json 로드 실패: {ex}")
+        return {}
 
-# 비-Sun 표준 포트/플러그/기타 캐비티 + Sun/Winner A시리즈 22종 자동 통합 DB
-CAVITY_DB: List[Tuple[str, str, List[Tuple[float, float]], bool]] = [
-    # 포트 / 플러그
-    ("M7_PLUG", "M7 PLUG",         [(12.4, 13.6), (6.5, 7.5), (5.5, 6.4)], False),
-    ("PF18",    "PF1/8",           [(16.0, 18.6), (8.2, 10.1)], False),
-    ("PF14",    "PF1/4",           [(21.8, 24.8), (11.1, 13.8)], False),
-    ("PF38",    "PF3/8",           [(25.8, 28.8), (14.5, 17.2)], False),
-    ("PF12",    "PF1/2",           [(29.0, 34.8), (18.2, 21.8)], False),
-    ("PF34",    "PF3/4",           [(41.0, 46.5), (23.5, 27.2)], False),
-    ("PF1",     "PF1",             [(47.5, 55.0), (29.5, 34.0)], False),
-    ("PF114",   "PF1-1/4",         [(55.0, 62.0), (38.0, 42.5)], False),
-    ("PF1-1_2", "PF1-1/2",         [(62.0, 70.0), (44.0, 48.5)], False),
-    ("PT18",    "PT1/8",           [(8.0, 9.6)], False),
-    ("PT14",    "PT1/4",           [(10.6, 13.6)], False),
-    ("PT38",    "PT3/8",           [(13.8, 17.0)], False),
-    ("PT12",    "PT1/2",           [(17.8, 21.5)], False),
-    # 비-Sun 카트리지 캐비티
-    ("CAV-3C",  "CAV-3C",          [(43.5, 46.5), (29.5, 31.0), (27.5, 28.6), (26.5, 27.6), (24.5, 25.6)], True),
-    ("10W-2",   "10W-2",           [(29.2, 31.0), (19.8, 21.4)], True),
-    ("NCS04-3", "NCS04-3",         [(22.3, 23.8), (16.0, 17.1), (14.5, 15.6), (13.5, 14.5)], True),
-    ("NCS06-3", "NCS06-3",         [(27.5, 28.6), (22.5, 23.5), (21.5, 22.5), (19.7, 20.7), (18.5, 19.5), (17.5, 18.5)], True),
-    ("CAV02-2", "CAV02-2",         [(31.2, 33.0), (18.6, 19.6), (17.0, 18.0), (12.2, 13.2), (11.2, 12.2)], True),
-    ("CAV04-2", "CAV04-2",         [(31.2, 33.0), (21.7, 22.7), (19.9, 20.9), (17.0, 18.0)], True),
-    ("CAV04-3", "CAV04-3",         [(31.2, 33.0), (21.7, 22.7), (19.9, 20.9), (17.0, 18.0), (15.4, 16.4), (14.5, 15.5)], True),
-    ("CAV-3M",  "CAV-3M",          [(47.0, 49.0), (39.0, 41.0), (32.5, 34.0), (30.5, 32.0), (29.3, 30.8)], True),
-    ("ISO-7789-22-04-0-98", "ISO-7789-22-04-0-98", [(35.2, 36.8), (21.5, 22.5), (20.0, 21.0), (18.5, 19.5), (16.5, 17.5)], True),
+
+SUN_WINNER_DB, SUN_ALIAS_MAP = _load_sun_winner_cavity_db()
+LIMSCO_DB = _load_limsco_cavity_port_db()
+if LIMSCO_DB.get("std_port_labels"):
+    STD_PORT_LABELS.update({str(k).upper(): str(v) for k, v in LIMSCO_DB["std_port_labels"].items()})
+
+PT_TAPER_PORTS: List[Dict] = list(LIMSCO_DB.get("pt_taper_ports", [])) or [
+    {"label": "PT1/8",   "d0_min": 7.6,  "d0_max": 9.4,  "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT1/4",   "d0_min": 10.2, "d0_max": 12.2, "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT3/8",   "d0_min": 13.2, "d0_max": 15.4, "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT1/2",   "d0_min": 17.0, "d0_max": 19.6, "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT3/4",   "d0_min": 21.8, "d0_max": 24.8, "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT1",     "d0_min": 27.5, "d0_max": 31.0, "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT1-1/4", "d0_min": 36.2, "d0_max": 40.2, "semi_deg_range": [1.4, 8.0]},
+    {"label": "PT1-1/2", "d0_min": 42.5, "d0_max": 47.0, "semi_deg_range": [1.4, 8.0]},
 ]
+JIS_ORING_DB: List[Dict] = list(LIMSCO_DB.get("jis_orings", []))
+LIMSCO_FORBID_BY_KEY: Dict[str, List[Tuple[float, float]]] = {}
+LIMSCO_NO_LS_KEYS: set = set()
+
+# 비-Sun 표준 포트/플러그/카트리지 캐비티 + Sun/Winner A시리즈 22종 통합 DB
+CAVITY_DB: List[Tuple[str, str, List[Tuple[float, float]], bool]] = []
+if LIMSCO_DB.get("pf_ports"):
+    for _ent in LIMSCO_DB["pf_ports"]:
+        CAVITY_DB.append((
+            str(_ent["key"]).upper(),
+            str(_ent["label"]),
+            [(float(r[0]), float(r[1])) for r in _ent.get("sig_ranges", [])],
+            False,
+        ))
+else:
+    CAVITY_DB.extend([
+        ("M7_PLUG", "M7 PLUG", [(12.4, 13.6), (6.5, 7.5), (5.5, 6.4)], False),
+        ("PF18",    "PF1/8",   [(16.0, 18.6), (8.2, 10.1)], False),
+        ("PF14",    "PF1/4",   [(21.8, 24.8), (11.1, 13.8)], False),
+        ("PF38",    "PF3/8",   [(25.0, 28.8), (14.5, 17.8)], False),
+        ("PF12",    "PF1/2",   [(29.0, 34.8), (18.2, 21.8)], False),
+        ("PF34",    "PF3/4",   [(41.0, 46.5), (23.5, 27.2)], False),
+        ("PF1",     "PF1",     [(47.5, 55.0), (29.5, 34.0)], False),
+        ("PF1-1_4", "PF1-1/4", [(52.0, 56.0), (38.5, 42.5)], False),
+        ("PF1-1_2", "PF1-1/2", [(59.5, 64.0), (44.0, 48.5)], False),
+    ])
+
+CAVITY_DB.extend([
+    ("PT18",  "PT1/8",   [(8.0, 9.6)], False),
+    ("PT14",  "PT1/4",   [(10.6, 13.6)], False),
+    ("PT38",  "PT3/8",   [(13.8, 17.0)], False),
+    ("PT12",  "PT1/2",   [(17.8, 21.5)], False),
+    ("PT34",  "PT3/4",   [(22.0, 26.2)], False),
+    ("PT1",   "PT1",     [(28.0, 33.2)], False),
+    ("PT114", "PT1-1/4", [(37.0, 43.6)], False),
+    ("PT112", "PT1-1/2", [(43.0, 49.5)], False),
+])
+
+if LIMSCO_DB.get("cavities"):
+    for _ent in LIMSCO_DB["cavities"]:
+        _ck = str(_ent["key"]).upper()
+        CAVITY_DB.append((
+            _ck,
+            str(_ent["label"]),
+            [(float(r[0]), float(r[1])) for r in _ent.get("sig_ranges", [])],
+            True,
+        ))
+        if _ent.get("forbid_ranges"):
+            LIMSCO_FORBID_BY_KEY[_ck] = [(float(r[0]), float(r[1])) for r in _ent["forbid_ranges"]]
+        if not _ent.get("ls_required", True):
+            LIMSCO_NO_LS_KEYS.add(_ck)
+
 for _ck, _ent in SUN_WINNER_DB.items():
     CAVITY_DB.append((
         _ck,
-        _ck,
+        str(_ent.get("sun_code", _ck)),
         [(float(r[0]), float(r[1])) for r in _ent.get("sig_ranges", [])],
         True,
     ))
@@ -1370,9 +1422,19 @@ def _normalize_cav_key(name: str) -> str:
     s = re.sub(r"^CAV_", "", s)
     if s in SUN_ALIAS_MAP:
         return SUN_ALIAS_MAP[s]
-    s_clean = re.sub(r"([_\-](LS|BOTTOMLESS|BOTTEMLESS|ALL|21\-82|23[_\-]78))+$", "", s).strip()
+    s_clean = re.sub(r"([_\-](LS|BOTTOMLESS|BOTTEMLESS|ALL|\d{2}[_\-]\d{2}))+$", "", s).strip()
     if s_clean in SUN_ALIAS_MAP:
         return SUN_ALIAS_MAP[s_clean]
+    if s_clean.startswith("ISO_7789") or s_clean.startswith("ISO-7789"):
+        return s_clean.replace("_", "-")
+    if s_clean in ("PF114", "PF1-1/4", "PF1_1_4"):
+        return "PF1-1_4"
+    if s_clean in ("PF112", "PF1-1/2", "PF1_1_2"):
+        return "PF1-1_2"
+    if s_clean in ("PT114", "PT1-1/4", "PT1-1_4", "PT1_1_4"):
+        return "PT114"
+    if s_clean in ("PT112", "PT1-1/2", "PT1-1_2", "PT1_1_2"):
+        return "PT112"
     if s_clean in ("10W2",):
         return "10W-2"
     if s_clean in ("CAV 3C", "CAV-3C", "3C"):
@@ -1439,6 +1501,18 @@ def _detect_entry_std_port_on_face(
     segs_d.sort(key=lambda x: (x[0], -x[2]))
     if segs_d[0][0] > 0.25:
         return None
+    if max_depth < 1e6:
+        # 국부 진입 검사: 반대편 캐비티/포트가 동축 관통된 경우, 진입면부터 직경이 다시 커지기 직전까지만 추출
+        entry_segs = [segs_d[0]]
+        prev_dia = segs_d[0][2]
+        for seg_it in segs_d[1:]:
+            if seg_it[2] > prev_dia + 0.35:
+                break
+            entry_segs.append(seg_it)
+            prev_dia = seg_it[2]
+            if len(entry_segs) >= 4:
+                break
+        segs_d = entry_segs
     dias_u = set(round(x[2], 1) for x in segs_d)
     if len(dias_u) > 4:
         return None
@@ -1454,11 +1528,40 @@ def _detect_entry_std_port_on_face(
         ("PF12",    "PF1/2",   (32.5, 35.0), (20.5, 21.6), (18.2, 19.2)),
         ("PF34",    "PF3/4",   (43.0, 46.5), (25.8, 27.0), (23.6, 24.8)),
         ("PF1",     "PF1",     (50.0, 55.0), (32.5, 34.0), (29.8, 31.2)),
+        ("PF1-1_4", "PF1-1/4", (52.0, 56.0), (38.8, 42.5), (38.5, 40.5)),
+        ("PF1-1_2", "PF1-1/2", (59.5, 64.0), (44.2, 48.5), (44.0, 46.2)),
     ]
     for key, lbl, r_ent, r_thd, r_tap in std_specs:
         if r_ent[0] <= d_ent <= r_ent[1] and r_thd[0] <= d_next <= r_thd[1]:
             if any(r_tap[0] <= dd <= r_tap[1] for dd in all_d) or len(segs_d) == 2:
                 return (key, lbl)
+    return None
+
+
+def _detect_entry_pt_port_on_face(
+    g: FeatureGroup,
+    fn: str,
+    dims: Tuple[float, float, float],
+    cone_segs: List[ConeSeg],
+) -> Optional[str]:
+    """진입면 fn 동축 테이퍼 원뿔(semi_deg 1.4°~8.0°, 실측 Creo 5.0° 포함)로 PT1/8~PT1-1/2 감지."""
+    if fn == "INTERNAL" or not cone_segs:
+        return None
+    for cn in cone_segs:
+        if abs(float(np.dot(cn.axis, g.axis))) < 0.995:
+            continue
+        wv = cn.p0 - g.anchor
+        if float(np.linalg.norm(wv - np.dot(wv, g.axis) * g.axis)) > 0.45:
+            continue
+        dc0 = _depth_from_face_3d(cn.p0, fn, dims)
+        dc1 = _depth_from_face_3d(cn.p1, fn, dims)
+        if min(dc0, dc1) > 0.25:
+            continue
+        d_nom = 2.0 * min(cn.r0, cn.r1)
+        for pt in PT_TAPER_PORTS:
+            lo_a, hi_a = pt.get("semi_deg_range", [1.4, 8.0])
+            if lo_a <= cn.semi_deg <= hi_a and pt["d0_min"] <= d_nom <= pt["d0_max"]:
+                return str(pt["label"])
     return None
 
 
@@ -1548,19 +1651,386 @@ _CREO_AUTO_NAME_RE = re.compile(
     r"^(EXTRUDE|REVOLVE|ROUND|CHAMFER|HOLE|DTM|A_|CSYS|COPY|MIRROR|PATTERN|GROUP|"
     r"COSMETIC|SKETCH|CURVE|SURFACE|BLEND|SWEEP|RIB|SHELL|DRAFT|OFFSET|FILL|"
     r"MERGE|TRIM|EXTEND|DATUM|AXIS|PLANE|POINT|FEAT|PROTRUSION|CUT|SLOT|BOSS|"
-    r"RIGHT|TOP|FRONT|BACK|BOTTOM|LEFT|PRT_CSYS|DEF_CSYS|SOLID)",
+    r"RIGHT|TOP|FRONT|BACK|BOTTOM|LEFT|PRT_CSYS|DEF_CSYS|SOLID|NOTE_\d+|ANNOT)",
     re.I,
 )
 
 
+def _decode_creo_note_str(raw: bytes) -> str:
+    """Creo #Notes 문자열 바이트 디코딩 (UTF-8 마커 \\xe8 처리)."""
+    if raw.startswith(b"\xe8"):
+        raw = raw[1:]
+    txt = raw.decode("utf-8", errors="ignore")
+    txt = re.sub(r"[\x00-\x1f\x7f]+", " ", txt).strip()
+    return txt
+
+
+def _extract_creo_annotation_notes(data: bytes) -> List[Dict]:
+    """Creo .prt 바이너리의 data(ae_sf_data) + #Notes(Sld_Notes)에서 사용자 3D 주석(텍스트 + 3D 좌표) 추출.
+    시스템 자동 홀 콜아웃 노트(Note_0: SCREW_SIZE/THREAD_SERIES 등)는 철저히 제외.
+    """
+    ae_ids: set = set()
+    ae_names: set = set()
+    idx_ae = data.find(b"data(ae_sf_data)")
+    if idx_ae >= 0:
+        ae_end = data.find(b"#DwgData", idx_ae)
+        if ae_end < 0:
+            ae_end = min(len(data), idx_ae + 20000)
+        ae_blk = data[idx_ae:ae_end]
+        # 첫 번째 AE 레코드 (풀 키-값 형식)
+        for m_ae in re.finditer(
+            rb"AE_Name\x00([^\x00]{1,40})\x00.{0,60}?AE_Id\x00", ae_blk, re.S
+        ):
+            nm_ae = _decode_creo_note_str(m_ae.group(1)).upper()
+            p_id = m_ae.end()
+            if p_id < len(ae_blk):
+                try:
+                    _, id_b, p_after = _read_creo_varint(ae_blk, p_id)
+                except Exception:
+                    continue
+                tail = ae_blk[p_after : p_after + 100]
+                if b"AE_Type\x00\x80\xdb" in tail:
+                    m_tp = re.search(rb"Annot_Type\x00(.)", tail, re.S)
+                    if m_tp and m_tp.group(1) == b"\x44":
+                        ae_ids.add(id_b)
+                        if nm_ae:
+                            ae_names.add(nm_ae)
+        # 후속 AE 레코드 (압축 형식: \xf6\xe3 <name>\x00 \xe3\xe2 <id_varint> \x80\xdb ... \x44)
+        for m_ae2 in re.finditer(rb"\xf6\xe3([^\x00]{1,40})\x00\xe3\xe2", ae_blk):
+            nm_ae = _decode_creo_note_str(m_ae2.group(1)).upper()
+            p_id = m_ae2.end()
+            if p_id >= len(ae_blk):
+                continue
+            try:
+                _, id_b, p_after = _read_creo_varint(ae_blk, p_id)
+            except Exception:
+                continue
+            if ae_blk[p_after : p_after + 2] == b"\x80\xdb":
+                tail2 = ae_blk[p_after + 2 : p_after + 18]
+                if b"\x44" in tail2:
+                    ae_ids.add(id_b)
+                    if nm_ae:
+                        ae_names.add(nm_ae)
+
+    idx_n = data.find(b"#Notes\n")
+    if idx_n < 0:
+        idx_n = data.find(b"#Notes")
+    if idx_n < 0:
+        return []
+    m_end = re.search(rb"\n#[A-Za-z]", data[idx_n + 6 :])
+    n_end = (idx_n + 6 + m_end.start()) if m_end else min(len(data), idx_n + 40000)
+    n_blk = data[idx_n:n_end]
+
+    hdrs = list(re.finditer(rb"(?:\xe0\x0aname\x00(?:\xf1)?|\xe3\xe2\xe2)([A-Za-z0-9_\-]{1,40})\x00", n_blk))
+    if not hdrs:
+        return []
+
+    sys_kw = (
+        b"THREAD_SERIES", b"STD_HOLE_TYPE", b"VAR_THREAD", b"DRILL_DEPTH",
+        b"SCREW_SIZE", b"METRIC_SIZE", b"PATTERN_NO", b"DRILL (",
+    )
+    notes_out: List[Dict] = []
+    for hi, hm in enumerate(hdrs):
+        note_nm = hm.group(1).decode("ascii", errors="ignore").strip()
+        s_off = hm.start()
+        e_off = hdrs[hi + 1].start() if (hi + 1) < len(hdrs) else len(n_blk)
+        chunk = n_blk[s_off:e_off]
+
+        # 시스템 자동 홀 콜아웃 노트 제외
+        if any(kw in chunk for kw in sys_kw):
+            continue
+        if ae_ids:
+            has_ae_ref = any((b"\x80\xdb" + id_b) in chunk for id_b in ae_ids)
+            if not has_ae_ref and note_nm.upper() not in ae_names:
+                continue
+
+        # 텍스트 추출 (풀 형식 vs 압축 형식)
+        txts: List[str] = []
+        tv_idx = chunk.find(b"text_value\x00")
+        if tv_idx >= 0:
+            p_tx = tv_idx + len(b"text_value\x00")
+            z_tx = chunk.find(b"\x00", p_tx)
+            if z_tx > p_tx:
+                t0 = _decode_creo_note_str(chunk[p_tx:z_tx])
+                if t0:
+                    txts.append(t0)
+            end_arr = chunk.find(b"note_ldr", z_tx if z_tx > 0 else p_tx)
+            if end_arr < 0:
+                end_arr = len(chunk)
+            sub_arr = chunk[(z_tx + 1) if z_tx > 0 else p_tx : end_arr]
+            for m_t in re.finditer(rb"\xf7.\x12([^\x00]{1,64})\x00", sub_arr):
+                ti = _decode_creo_note_str(m_t.group(1))
+                if ti:
+                    txts.append(ti)
+        else:
+            fb_idx = chunk.find(b"\xfb\xe2\xf7")
+            if fb_idx >= 0:
+                stop_idx = chunk.find(b"\xf5\xeb", fb_idx)
+                if stop_idx < 0:
+                    stop_idx = chunk.find(b"\x10\x10\xe3", fb_idx)
+                if stop_idx < 0:
+                    stop_idx = len(chunk)
+                sub_arr = chunk[fb_idx:stop_idx]
+                for m_t in re.finditer(rb"\x12([^\x00]{1,64})\x00", sub_arr):
+                    ti = _decode_creo_note_str(m_t.group(1))
+                    if ti:
+                        txts.append(ti)
+        txt = "\n".join(txts).strip()
+        if not txt:
+            continue
+        if re.match(r"^M\d+\s*[xX]\s*[\d.]+\s*ISO", txt, re.I):
+            continue
+
+        # 3D 부착 좌표 point_creo 추출
+        pt_creo: Optional[np.ndarray] = None
+        pt_idx = chunk.find(b"point\x00\xf8\x03")
+        if pt_idx >= 0:
+            bp = pt_idx + len(b"point\x00\xf8\x03")
+            vals: List[float] = []
+            for _ in range(3):
+                v, bp = _decode_creo_double(chunk, bp)
+                if v is None or not math.isfinite(v) or abs(v) > 50000.0:
+                    vals = []
+                    break
+                vals.append(float(v))
+            if len(vals) == 3:
+                pt_creo = np.array(vals, dtype=np.float64)
+        else:
+            priv_pos = chunk.find(b"\xeb\x20\x00\x00\x00")
+            if priv_pos < 0:
+                priv_pos = chunk.find(b"private_attribute\x00")
+            if priv_pos > 0:
+                att_start = chunk.find(b"\xe3\x00\xe3")
+                lo_scan = max((att_start + 3) if att_start >= 0 else 0, priv_pos - 32)
+                for p0 in range(lo_scan, priv_pos):
+                    bp = p0
+                    vals = []
+                    ok = True
+                    for _ in range(3):
+                        v, bp = _decode_creo_double(chunk, bp)
+                        if v is None or not math.isfinite(v) or abs(v) > 50000.0:
+                            ok = False
+                            break
+                        vals.append(float(v))
+                    if ok and bp in (priv_pos, priv_pos - 2):
+                        # view_id 바로 뒤에서 시작하는 유효한 3좌표 우선 채택
+                        pt_creo = np.array(vals, dtype=np.float64)
+                        if bp == priv_pos:
+                            break
+
+        if not ae_ids and pt_creo is None:
+            continue
+        notes_out.append({
+            "name": note_nm,
+            "text": txt,
+            "point_creo": pt_creo,
+        })
+    return notes_out
+
+
+def _extract_creo_hole_bboxes(data: bytes) -> List[Dict]:
+    """Creo .prt #FeatDefs 내 홀 피처 원본(미절단) BBox와 118° 날끝 플래그 추출.
+    Creo는 동일 홀 피처에 원본 툴 바디 BBox와 불리언 절단 B-Rep BBox를 쌍으로 저장하므로,
+    85바이트 이내 연속 BBox 중 최대 치수 BBox(원본 설계 깊이)를 채택한다.
+    """
+    s_fd = data.find(b"#FeatDefs")
+    e_fd = data.find(b"#DwgData", s_fd) if s_fd >= 0 else len(data)
+    if s_fd < 0:
+        s_fd, e_fd = 0, len(data)
+    sub = data[s_fd:e_fd]
+    hits = [m.start() for m in re.finditer(rb"\xe3\xf5\x96\x92\x62", sub)]
+    raw_bbs: List[Tuple[int, np.ndarray, np.ndarray]] = []
+    for off in hits:
+        bp = off + 5
+        vals: List[float] = []
+        ok = True
+        for _ in range(6):
+            v, bp = _decode_creo_double(sub, bp)
+            if v is None or not math.isfinite(v) or abs(v) > 50000.0:
+                ok = False
+                break
+            vals.append(float(v))
+        if ok:
+            mx = np.array(vals[:3], dtype=np.float64)
+            mn = np.array(vals[3:], dtype=np.float64)
+            if np.all(mx >= mn - 0.05):
+                raw_bbs.append((off, mn, mx))
+
+    feats: List[Dict] = []
+    i = 0
+    while i < len(raw_bbs):
+        grp = [raw_bbs[i]]
+        j = i + 1
+        while j < len(raw_bbs) and raw_bbs[j][0] - grp[-1][0] <= 85:
+            grp.append(raw_bbs[j])
+            j += 1
+        off, mn, mx = max(grp, key=lambda x: float(np.max(x[2] - x[1])))
+        sz = mx - mn
+        order = np.argsort(sz)
+        d0, d1, d2 = float(sz[order[0]]), float(sz[order[1]]), float(sz[order[2]])
+        ax_idx: Optional[int] = None
+        dia: float = 0.0
+        if 1.5 <= d0 <= 55.0 and abs(d0 - d1) <= 0.35:
+            ax_idx = int(order[2])
+            dia = 0.5 * (d0 + d1)
+        elif 1.5 <= d1 <= 55.0 and abs(d1 - d2) <= 0.35 and d0 >= 1.0:
+            ax_idx = int(order[0])
+            dia = 0.5 * (d1 + d2)
+        if ax_idx is not None:
+            win = sub[max(0, off - 400) : off]
+            has_118 = False
+            for k in range(0, max(0, len(win) - 3)):
+                dv, _ = _decode_creo_double(win, k)
+                if dv is not None and abs(abs(dv) - 118.0) < 0.1:
+                    has_118 = True
+                    break
+            feats.append({
+                "mn": mn,
+                "mx": mx,
+                "ax_idx": ax_idx,
+                "dia": dia,
+                "has_118": has_118,
+            })
+        i = j
+    return feats
+
+
+def _build_prt_hole_bboxes_uvw(
+    groups: List[FeatureGroup],
+    dims: Tuple[float, float, float],
+    prt_meta: Dict,
+) -> List[Tuple[np.ndarray, np.ndarray, int, float, bool]]:
+    """Creo .prt 홀 원본 BBox를 매니폴드 로컬 (u, v, w) 좌표계로 변환."""
+    raw_hbs: List[Dict] = list(prt_meta.get("hole_bboxes", []))
+    if not raw_hbs:
+        return []
+    W, H, D = dims
+    ext = [g for g in groups if g.entry_face != "INTERNAL" and g.segs]
+
+    def _xform_bb(mn: np.ndarray, mx: np.ndarray, cfg: Tuple[int, int, int, float, float, float]) -> Tuple[np.ndarray, np.ndarray]:
+        sx, sy, sz, ox, oy, oz = cfg
+        pts = [mn, mx]
+        xs = [(W - (p[0] - ox)) if sx < 0 else (p[0] - ox) for p in pts]
+        ys = [(H - (p[1] - oy)) if sy < 0 else (p[1] - oy) for p in pts]
+        zs = [(D - (p[2] - oz)) if sz < 0 else (p[2] - oz) for p in pts]
+        lo = np.array([min(xs), min(ys), min(zs)], dtype=np.float64)
+        hi = np.array([max(xs), max(ys), max(zs)], dtype=np.float64)
+        return lo, hi
+
+    def _score_cfg(cfg: Tuple[int, int, int, float, float, float]) -> int:
+        if not ext:
+            return 0
+        hits = 0
+        tfs = [(_xform_bb(hb["mn"], hb["mx"], cfg), hb["ax_idx"], hb["dia"]) for hb in raw_hbs]
+        for g in ext:
+            ax_g = int(np.argmax(np.abs(g.axis)))
+            core_d = min(s.dia for s in g.segs)
+            for (lo, hi), ax_f, dia in tfs:
+                if ax_f != ax_g or abs(dia - core_d) > 0.6:
+                    continue
+                mid = 0.5 * (lo + hi)
+                diff = mid - g.anchor
+                diff[ax_g] = 0.0
+                if float(np.linalg.norm(diff)) <= 1.2:
+                    hits += 1
+                    break
+        return hits
+
+    if prt_meta.get("creo_xform"):
+        best_cfg = tuple(prt_meta["creo_xform"])
+    else:
+        pref_cfgs = [
+            (-1, 1, 1, 0.0, -H, -D),
+            (1, -1, -1, 0.0, 0.0, 0.0),
+            (1, 1, 1, 0.0, 0.0, 0.0),
+        ]
+        best_cfg = pref_cfgs[0]
+        best_sc = -1
+        for cfg in pref_cfgs:
+            sc = _score_cfg(cfg)
+            if sc > best_sc:
+                best_sc = sc
+                best_cfg = cfg
+        if best_sc > 0:
+            prt_meta["creo_xform"] = best_cfg
+
+    out: List[Tuple[np.ndarray, np.ndarray, int, float, bool]] = []
+    for hb in raw_hbs:
+        lo, hi = _xform_bb(hb["mn"], hb["mx"], best_cfg)
+        out.append((lo, hi, int(hb["ax_idx"]), float(hb["dia"]), bool(hb["has_118"])))
+    return out
+
+
+def _resolve_prt_hole_depth_for_face(
+    g: FeatureGroup,
+    fn: str,
+    target_core_d: float,
+    step_cyl_depth: float,
+    dims: Tuple[float, float, float],
+    prt_hole_bboxes_uvw: List[Tuple[np.ndarray, np.ndarray, int, float, bool]],
+) -> Optional[Tuple[bool, float]]:
+    """PRT 원본 BBox 기반 홀 관통 여부 및 실제 설계 깊이 산출 (118° 날끝/어깨 자동 판별).
+    반환: (is_thru, depth_mm) 또는 None
+    """
+    if not prt_hole_bboxes_uvw or fn == "INTERNAL" or not g.segs:
+        return None
+    ax_g = int(np.argmax(np.abs(g.axis)))
+    dim_ax = float(dims[ax_g])
+    cands: List[Tuple[bool, float, float, bool]] = []
+    for lo, hi, ax_f, dia, has_118 in prt_hole_bboxes_uvw:
+        if ax_f != ax_g or abs(dia - target_core_d) > 0.6:
+            continue
+        mid = 0.5 * (lo + hi)
+        diff = mid - g.anchor
+        diff[ax_g] = 0.0
+        if float(np.linalg.norm(diff)) > 1.2:
+            continue
+        span_lo, span_hi = float(lo[ax_g]), float(hi[ax_g])
+        cl_lo, cl_hi = max(0.0, span_lo), min(dim_ax, span_hi)
+        if fn in ("LEFT", "TOP", "FRONT"):
+            if span_lo > 1.5 or cl_hi <= 1.0:
+                continue
+            d_prt = cl_hi
+        else:
+            if span_hi < dim_ax - 1.5 or (dim_ax - cl_lo) <= 1.0:
+                continue
+            d_prt = dim_ax - cl_lo
+        is_thru = (cl_lo <= 0.5 and cl_hi >= dim_ax - 0.5)
+        cands.append((is_thru, d_prt, dia, has_118))
+    if not cands:
+        return None
+
+    is_thru, d_prt, dia, has_118 = max(cands, key=lambda x: (x[0], x[1]))
+    if is_thru:
+        return (True, dim_ax)
+    if not has_118:
+        return (False, d_prt)
+
+    tip_h = 0.5 * dia / math.tan(math.radians(59.0))
+    d_sh = d_prt - tip_h
+    err_tip = abs(d_prt - round(d_prt))
+    err_sh = abs(d_sh - round(d_sh))
+    if err_sh < 0.08 and err_tip > 0.12:
+        return (False, float(round(d_sh)))
+    if err_tip < 0.08 and err_sh > 0.12:
+        return (False, float(round(d_prt)))
+    if err_tip < 0.08 and err_sh < 0.08:
+        if abs(step_cyl_depth - round(d_sh)) <= 0.15:
+            return (False, float(round(d_sh)))
+        return (False, float(round(d_prt)))
+    if err_sh + 0.05 < err_tip:
+        return (False, d_sh)
+    return (False, d_prt)
+
+
 def parse_creo_prt_metadata(prt_path: Optional[Path]) -> Dict:
-    """Creo .prt 바이너리에서 가공홀/캐비티 파일명, font3d 각인, 모델트리 사용자 지정 피처명(밸브코드+3D BBox+탭규격) 추출."""
+    """Creo .prt 바이너리에서 가공홀/캐비티 파일명, font3d 각인, 모델트리 사용자 지정 피처명, 3D 주석(#Notes), 홀 원본 BBox 추출."""
     if prt_path is None or not prt_path.exists():
-        return {"prt_path": None, "hole_files": [], "font3d_texts": [], "named_features": []}
+        return {"prt_path": None, "hole_files": [], "font3d_texts": [], "named_features": [], "annotation_notes": [], "hole_bboxes": []}
     try:
         data = prt_path.read_bytes()
     except Exception:
-        return {"prt_path": str(prt_path), "hole_files": [], "font3d_texts": [], "named_features": []}
+        return {"prt_path": str(prt_path), "hole_files": [], "font3d_texts": [], "named_features": [], "annotation_notes": [], "hole_bboxes": []}
 
     hole_files: List[str] = []
     for m in re.finditer(rb"\xf7.\x01\x00([A-Za-z0-9_\-\./() ]{2,40})\x00\xe3(S2D\d{4})?", data):
@@ -1628,7 +2098,7 @@ def parse_creo_prt_metadata(prt_path: Optional[Path]) -> Dict:
             b"\xf1\xf7\x80\xe3\xe3",
         ]
         for fid, fid_b, nm in raw_named:
-            if len(nm) < 2 or _CREO_AUTO_NAME_RE.match(nm):
+            if (len(nm) < 1) or (len(nm) == 1 and not nm.isalpha()) or _CREO_AUTO_NAME_RE.match(nm):
                 continue
             # 피처 본문 레코드 위치 탐색
             rec_pos = -1
@@ -1678,11 +2148,16 @@ def parse_creo_prt_metadata(prt_path: Optional[Path]) -> Dict:
                 "screw_size": screw_sz,
             })
 
+    annotation_notes = _extract_creo_annotation_notes(data)
+    hole_bboxes = _extract_creo_hole_bboxes(data)
+
     return {
         "prt_path": str(prt_path),
         "hole_files": hole_files,
         "font3d_texts": font3d_texts,
         "named_features": named_features,
+        "annotation_notes": annotation_notes,
+        "hole_bboxes": hole_bboxes,
     }
 
 
@@ -1778,7 +2253,7 @@ def _measure_sun_ls(
         prev2 = segs_d[idx_da - 2]
         if (prev[0] - prev2[1]) <= 0.1 and prev2[2] > prev[2] + 2.0:
             d_ls = prev2[1]
-    if d_ls <= 0.95:
+    if d_ls < 0.35:
         return True, 0.0
     return True, d_ls
 
@@ -1848,26 +2323,47 @@ def _measure_cavity_ls(g: FeatureGroup, dims: Tuple[float, float, float]) -> Tup
 
 
 def _map_jis_oring_name(d_out: float, dep: float) -> str:
+    if JIS_ORING_DB:
+        for ent in JIS_ORING_DB:
+            if ent["d_out_min"] <= d_out <= ent["d_out_max"] and ent["dep_min"] <= dep <= ent["dep_max"]:
+                return str(ent["name"])
+        # 깊이만 약간 벗어난 경우 외경 매칭 허용 (P18~P38)
+        for ent in JIS_ORING_DB:
+            if ent["d_out_min"] <= d_out <= ent["d_out_max"] and d_out >= 22.0:
+                return str(ent["name"])
+        return ""
+    if 9.6 <= d_out <= 10.6 and 1.0 <= dep <= 1.8:
+        return "P7"
     if 11.5 <= d_out <= 12.6 and 1.1 <= dep <= 1.8:
         return "P9"
     if 12.7 <= d_out <= 13.8 and 1.1 <= dep <= 1.8:
         return "P10"
     if 15.5 <= d_out <= 17.0 and 1.3 <= dep <= 2.3:
         return "P12"
-    if 23.0 <= d_out <= 25.5:
+    if 17.5 <= d_out <= 19.2 and 1.3 <= dep <= 2.4:
+        return "P14"
+    if 23.0 <= d_out <= 25.2:
         return "P18"
+    if 25.3 <= d_out <= 26.9:
+        return "P22"
     if 27.0 <= d_out <= 29.0:
         return "P22A"
     if 29.2 <= d_out <= 31.2:
         return "P24"
-    if 31.5 <= d_out <= 34.0:
+    if 31.5 <= d_out <= 33.4:
         return "P26"
+    if 33.5 <= d_out <= 34.9:
+        return "P28"
     if 35.0 <= d_out <= 36.8:
         return "P30"
     if 37.0 <= d_out <= 39.2:
         return "P32"
     if 39.3 <= d_out <= 41.5:
         return "P34"
+    if 41.6 <= d_out <= 43.8:
+        return "P36"
+    if 43.9 <= d_out <= 46.2:
+        return "P38"
     return ""
 
 
@@ -2208,44 +2704,67 @@ def _cavity_split_vs_opposite_port(
     if opp_std is None:
         return None
 
-    # 진입면 기준 깊이 순 정렬
-    segs_ent = []
+    # 반대면(opp_fn) 진입면 기준 깊이 순 정렬 → 직경이 다시 커지기 직전까지를 opp_segs로 분리
+    segs_opp = []
     for s in g.segs:
-        d0 = _depth_from_face_3d(s.p0, g.entry_face, dims)
-        d1 = _depth_from_face_3d(s.p1, g.entry_face, dims)
-        segs_ent.append((min(d0, d1), max(d0, d1), s.dia, s))
-    segs_ent.sort(key=lambda x: (x[0], -x[2]))
-
-    # 반대면 표준 포트 구간(opp_d <= 22mm) 최소 직경 탐색
-    opp_d_segs = []
-    for _, _, dia, s in segs_ent:
         od0 = _depth_from_face_3d(s.p0, opp_fn, dims)
         od1 = _depth_from_face_3d(s.p1, opp_fn, dims)
-        if min(od0, od1) <= 22.0:
-            opp_d_segs.append((min(od0, od1), max(od0, od1), dia, s))
-    if not opp_d_segs:
-        return None
-    opp_d_segs.sort(key=lambda x: (x[0], -x[2]))
-    d_opp_tap = min(x[2] for x in opp_d_segs)
+        segs_opp.append((min(od0, od1), max(od0, od1), s.dia, s))
+    segs_opp.sort(key=lambda x: (x[0], -x[2]))
 
-    # 진입면에서부터 내려오며 직경이 급격히 줄어드는 경계(반대면 세경 드릴 시작) 탐색
-    cav_segs = []
     opp_segs = []
-    in_opp = False
-    cav_min_d = 1e9
-    for d0, d1, dia, s in segs_ent:
-        od0 = _depth_from_face_3d(s.p0, opp_fn, dims)
-        od1 = _depth_from_face_3d(s.p1, opp_fn, dims)
-        if not in_opp:
-            if min(od0, od1) <= 22.0 and cav_segs and (dia <= cav_min_d * 0.65 or dia < d_opp_tap * 0.98):
-                in_opp = True
-            elif cav_segs and dia <= cav_min_d * 0.65 and dia <= d_opp_tap + 0.5:
-                in_opp = True
-        if in_opp:
-            opp_segs.append((od0, od1, dia, s))
-        else:
-            cav_segs.append((d0, d1, dia, s))
-            cav_min_d = min(cav_min_d, dia)
+    cav_segs = []
+    in_cav = False
+    prev_od = segs_opp[0][2]
+    for od0, od1, dia, s in segs_opp:
+        if not in_cav:
+            if opp_segs and dia > prev_od + 0.35:
+                in_cav = True
+            else:
+                opp_segs.append((od0, od1, dia, s))
+                prev_od = dia
+        if in_cav:
+            d0 = _depth_from_face_3d(s.p0, g.entry_face, dims)
+            d1 = _depth_from_face_3d(s.p1, g.entry_face, dims)
+            cav_segs.append((min(d0, d1), max(d0, d1), dia, s))
+
+    # 단조 감소 분리 실패 시 기존 폴백 로직 수행
+    if not cav_segs or not opp_segs:
+        segs_ent = []
+        for s in g.segs:
+            d0 = _depth_from_face_3d(s.p0, g.entry_face, dims)
+            d1 = _depth_from_face_3d(s.p1, g.entry_face, dims)
+            segs_ent.append((min(d0, d1), max(d0, d1), s.dia, s))
+        segs_ent.sort(key=lambda x: (x[0], -x[2]))
+
+        opp_d_segs = []
+        for _, _, dia, s in segs_ent:
+            od0 = _depth_from_face_3d(s.p0, opp_fn, dims)
+            od1 = _depth_from_face_3d(s.p1, opp_fn, dims)
+            if min(od0, od1) <= 22.0:
+                opp_d_segs.append((min(od0, od1), max(od0, od1), dia, s))
+        if not opp_d_segs:
+            return None
+        opp_d_segs.sort(key=lambda x: (x[0], -x[2]))
+        d_opp_tap = min(x[2] for x in opp_d_segs)
+
+        cav_segs = []
+        opp_segs = []
+        in_opp = False
+        cav_min_d = 1e9
+        for d0, d1, dia, s in segs_ent:
+            od0 = _depth_from_face_3d(s.p0, opp_fn, dims)
+            od1 = _depth_from_face_3d(s.p1, opp_fn, dims)
+            if not in_opp:
+                if min(od0, od1) <= 22.0 and cav_segs and (dia <= cav_min_d * 0.65 or dia < d_opp_tap * 0.98):
+                    in_opp = True
+                elif cav_segs and dia <= cav_min_d * 0.65 and dia <= d_opp_tap + 0.5:
+                    in_opp = True
+            if in_opp:
+                opp_segs.append((od0, od1, dia, s))
+            else:
+                cav_segs.append((d0, d1, dia, s))
+                cav_min_d = min(cav_min_d, dia)
 
     if not cav_segs or not opp_segs:
         return None
@@ -2382,7 +2901,10 @@ def bind_prt_cavities_to_groups(
                 _, rngs, is_cav = ent
                 if (not is_cav) and len(dias) > 5:
                     continue
-                forbid = [(float(r[0]), float(r[1])) for r in sun_ent.get("forbid_ranges", [])] if sun_ent else None
+                forbid = (
+                    [(float(r[0]), float(r[1])) for r in sun_ent.get("forbid_ranges", [])]
+                    if sun_ent else LIMSCO_FORBID_BY_KEY.get(norm_k)
+                )
                 sc = _match_sig_score(dias, rngs, forbid_ranges=forbid)
                 if sc > 0:
                     if sun_ent and not _check_sun_body_len(g, dims, sun_ent):
@@ -2399,7 +2921,7 @@ def bind_prt_cavities_to_groups(
             disp, is_cav = _format_std_port_or_cavity(pname)
             if is_cav:
                 nk = _normalize_cav_key(pname)
-                g.cavity_file = nk if nk in SUN_WINNER_DB else pname.strip()
+                g.cavity_file = str(SUN_WINNER_DB[nk]["sun_code"]) if nk in SUN_WINNER_DB else pname.strip()
             else:
                 g.cavity_file = disp
             g.is_cavity = is_cav
@@ -2420,7 +2942,7 @@ def bind_prt_cavities_to_groups(
         for (pi, pname), gi in zip(rem_cav_prt, rem_multi_g):
             g = external[gi]
             nk = _normalize_cav_key(pname)
-            g.cavity_file = nk if nk in SUN_WINNER_DB else pname.strip()
+            g.cavity_file = str(SUN_WINNER_DB[nk]["sun_code"]) if nk in SUN_WINNER_DB else pname.strip()
             g.is_cavity = True
             assigned_groups.add(gi)
             used_prt_idx.add(pi)
@@ -2442,7 +2964,10 @@ def bind_prt_cavities_to_groups(
             if (not is_cav) and len(dias) > 5:
                 continue
             sun_ent = SUN_WINNER_DB.get(sk)
-            forbid = [(float(r[0]), float(r[1])) for r in sun_ent.get("forbid_ranges", [])] if sun_ent else None
+            forbid = (
+                [(float(r[0]), float(r[1])) for r in sun_ent.get("forbid_ranges", [])]
+                if sun_ent else LIMSCO_FORBID_BY_KEY.get(sk)
+            )
             sc = _match_sig_score(dias, rngs, forbid_ranges=forbid)
             if sc > 0 and sun_ent and not _check_sun_body_len(g, dims, sun_ent):
                 continue
@@ -2454,6 +2979,15 @@ def bind_prt_cavities_to_groups(
         if best_info is not None and best_sc > 0:
             g.cavity_file = best_info[0]
             g.is_cavity = best_info[1]
+
+    # 2-4) PT 테이퍼 포트(PT1/8~PT1-1/2, semi_deg 1.4°~8.0°) 미매칭 진입면 자동 확정
+    for g in external:
+        if g.is_mounting or g.is_cavity or g.cavity_file:
+            continue
+        pt_lbl = _detect_entry_pt_port_on_face(g, g.entry_face, dims, cone_segs)
+        if pt_lbl:
+            g.cavity_file = pt_lbl
+            g.is_cavity = False
 
     # 2-5) 경사가공 3유형(A-1 얕은 오링홈, A-2 단독 외면, B 캐비티 내부) 통합 해석
     _resolve_oblique_drills(groups, dims, cone_segs)
@@ -2496,6 +3030,9 @@ def bind_prt_cavities_to_groups(
         return ",".join(parts) + ",\n         "
 
     # A-2로 승격된 단독 외면 경사포트 포함하여 외부 그룹 전체 작업지시서 생성
+    prt_hole_bboxes_uvw = _build_prt_hole_bboxes_uvw(groups, dims, prt_meta)
+    prt_meta["prt_hole_bboxes_uvw"] = prt_hole_bboxes_uvw
+
     all_ext = [g for g in groups if g.entry_face != "INTERNAL"]
     for g in all_ext:
         # 유형 A-2: 외곽면 직접 진입 단독 경사포트
@@ -2510,9 +3047,11 @@ def bind_prt_cavities_to_groups(
         if not g.is_mounting and not g.cavity_file and not g.thru and not g.bottom_oring and not g.linked_obliques and len(dias) == 1 and tot_l <= 35.0:
             for m_sz, lo, hi in tap_table:
                 if lo <= core_d <= hi:
+                    prt_res_t = _resolve_prt_hole_depth_for_face(g, g.entry_face, core_d, tot_l, dims, prt_hole_bboxes_uvw)
+                    tap_l = prt_res_t[1] if (prt_res_t is not None and not prt_res_t[0]) else tot_l
                     g.is_mounting = True
                     g.mount_kind = "TAP"
-                    g.work_spec = f"M{m_sz}X{_fmt_l(tot_l)}L"
+                    g.work_spec = f"M{m_sz}X{_fmt_l(tap_l)}L"
                     break
             if g.is_mounting:
                 continue
@@ -2540,28 +3079,40 @@ def bind_prt_cavities_to_groups(
         if split_cav is not None:
             cav_core_d, cav_depth, _, _, _ = split_cav
             core_d = cav_core_d
+            base_depth = cav_depth
             len_str = f"{_fmt_l(cav_depth)}L"
         else:
+            base_depth = tot_l
             len_str = "THRU" if g.thru else f"{_fmt_l(tot_l)}L"
+        # PRT 피처 원본(미절단) 깊이 우선 적용 (단, 취부 관통홀 HOLE 및 1SH10 제외)
+        if not (g.is_mounting and g.mount_kind == "HOLE"):
+            prt_res = _resolve_prt_hole_depth_for_face(g, g.entry_face, core_d, base_depth, dims, prt_hole_bboxes_uvw)
+            if prt_res is not None:
+                prt_thru, prt_depth = prt_res
+                len_str = "THRU" if prt_thru else f"{_fmt_l(prt_depth)}L"
         if g.cavity_file:
             sun_ent = SUN_WINNER_DB.get(_normalize_cav_key(g.cavity_file))
             if g.is_cavity and sun_ent is not None:
-                disp_cav = re.sub(r"([_\-]LS)+$", "", g.cavity_file, flags=re.I).strip()
+                disp_cav = str(sun_ent["sun_code"])
+                g.cavity_file = disp_cav
                 ok_ls, d_ls = _measure_sun_ls(g, dims, sun_ent)
-                if ok_ls:
-                    ls_tag = "(LS)" if d_ls <= 0.0 else f"(LS+{_fmt_ls_val(d_ls)}L)"
-                    spec = f"Ø{_fmt_d(core_d)}X{len_str},{disp_cav}{ls_tag}"
-                else:
-                    spec = f"Ø{_fmt_d(core_d)}X{len_str},{disp_cav}"
+                if not ok_ls:
+                    d_ls = float(sun_ent.get("default_ls_depth", 0.0))
+                ls_tag = "(LS)" if d_ls < 0.35 else f"(LS+{_fmt_ls_val(d_ls)}L)"
+                spec = f"Ø{_fmt_d(core_d)}X{len_str},{disp_cav}{ls_tag}"
                 if g.linked_obliques:
                     spec = _format_linked_obliques_prefix(g.linked_obliques) + spec
             else:
                 ls_depth, outer_cb = _measure_cavity_ls(g, dims)
                 if g.is_cavity:
+                    no_ls = _normalize_cav_key(g.cavity_file) in LIMSCO_NO_LS_KEYS
                     if outer_cb is not None:
                         d_cb, l_cb, ls2 = outer_cb
-                        spec = f"Ø{_fmt_d(d_cb)}X{_fmt_l(l_cb)}L,{g.cavity_file}(LS+{_fmt_ls_val(ls2)}L)"
-                    elif ls_depth is not None:
+                        if no_ls:
+                            spec = f"Ø{_fmt_d(core_d)}X{len_str},Ø{_fmt_d(d_cb)}X{_fmt_l(l_cb)}L(C.B),{g.cavity_file}"
+                        else:
+                            spec = f"Ø{_fmt_d(d_cb)}X{_fmt_l(l_cb)}L,{g.cavity_file}(LS+{_fmt_ls_val(ls2)}L)"
+                    elif (not no_ls) and ls_depth is not None:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}(LS+{_fmt_ls_val(ls_depth)}L)"
                     else:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}"
@@ -2570,8 +3121,8 @@ def bind_prt_cavities_to_groups(
                 else:
                     if "M7 PLUG" in g.cavity_file and ls_depth is not None and ls_depth >= 1.5:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}(CB)"
-                    elif g.cavity_file == "PF1/8" and ls_depth is not None and ls_depth >= 2.0:
-                        spec = f"Ø{_fmt_d(core_d)}X{len_str},PF1/8(CBX{_fmt_ls_val(ls_depth)}L)"
+                    elif g.cavity_file in ("PF1/8", "PF1/4", "PF3/8") and ls_depth is not None and ls_depth >= 2.0:
+                        spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}(CBX{_fmt_ls_val(ls_depth)}L)"
                     else:
                         spec = f"Ø{_fmt_d(core_d)}X{len_str},{g.cavity_file}"
                     if g.linked_obliques:
@@ -2956,25 +3507,35 @@ def bind_model_tree_names(
                 ov = min(t_g1, hi_b) - max(t_g0, lo_b)
                 if ov < -5.0:
                     continue
+                # 양면 관통홀의 경우 BBox가 반대면에만 닿으면 반대면으로 귀속!
+                target_fn = g.entry_face
+                if g.thru and len(g.open_faces) >= 2:
+                    ent_d_min = min(_depth_from_face_3d(lo_u, g.entry_face, dims), _depth_from_face_3d(hi_u, g.entry_face, dims))
+                    opp_fn = OPPOSITE_FACE.get(g.entry_face)
+                    if opp_fn and opp_fn in g.open_faces:
+                        opp_d_min = min(_depth_from_face_3d(lo_u, opp_fn, dims), _depth_from_face_3d(hi_u, opp_fn, dims))
+                        if opp_d_min <= 1.5 and ent_d_min > 1.5:
+                            target_fn = opp_fn
                 sc = 100.0 - d_ln * 6.0 + min(ov, 30.0) * 0.5
                 if sk_norm and g.cavity_file and _normalize_cav_key(g.cavity_file) == sk_norm:
                     sc += 50.0
                 if nf["sketch"] and g.is_cavity:
                     sc += 15.0
-                pairs.append((sc, ni, gi))
+                pairs.append((sc, ni, gi, target_fn))
         pairs.sort(key=lambda x: -x[0])
         used_n, used_g, matched = set(), set(), []
         tot_sc = 0.0
-        for sc, ni, gi in pairs:
-            if ni in used_n or gi in used_g:
+        for sc, ni, gi, target_fn in pairs:
+            if ni in used_n or (target_fn, gi) in used_g:
                 continue
-            used_n.add(ni); used_g.add(gi)
-            matched.append((ni, gi, sc))
+            used_n.add(ni); used_g.add((target_fn, gi))
+            matched.append((ni, gi, target_fn, sc))
             tot_sc += sc
         return len(matched), tot_sc, matched
 
     # Creo 기본 축매핑(u=W-x, v=H+y, w=D+z) 우선 확인 후, 부족하면 8부호 전체 탐색
     best_res = (0, -1e9, [])
+    best_cfg = (-1, 1, 1, 0.0, -H, -D)
     pref_cfgs = [
         (-1, 1, 1, 0.0, -H, -D),
         (1, -1, -1, 0.0, 0.0, 0.0),
@@ -2986,6 +3547,7 @@ def bind_model_tree_names(
         n_m, s_m, mp = _score_mapping(with_bb, *cfg)
         if (n_m, s_m) > (best_res[0], best_res[1]):
             best_res = (n_m, s_m, mp)
+            best_cfg = cfg
     if best_res[0] < len(with_bb):
         for sx in (1, -1):
             for sy in (1, -1):
@@ -3000,27 +3562,229 @@ def bind_model_tree_names(
                                 n_m, s_m, mp = _score_mapping(with_bb, *cfg)
                                 if (n_m, s_m) > (best_res[0], best_res[1]):
                                     best_res = (n_m, s_m, mp)
+                                    best_cfg = cfg
                                 if best_res[0] == len(with_bb) and s_m > len(with_bb) * 90.0:
                                     break
 
+    if best_res[0] > 0:
+        prt_meta["creo_xform"] = best_cfg
+
     cone_segs = cone_segs or []
     bound_cnt = 0
-    for ni, gi, _ in best_res[2]:
+    for ni, gi, target_fn, _ in best_res[2]:
         nf = with_bb[ni]
         g = ext[gi]
         nm = nf["name"]
-        g.model_tree_name = nm
-        # 세목 탭(예: M10×0.75 EYE-BOLT) 보강
-        if nf.get("screw_size") and not g.is_cavity:
-            tot_l = _smart_drill_depth(g, dims, cone_segs)
-            g.is_mounting = True
-            g.mount_kind = "TAP"
-            g.work_spec = f"{nf['screw_size']}X{round(tot_l):.0f}L"
-        if g.is_cavity or not g.is_engraved:
-            g.port_name = nm
-            face_port_names[(g.entry_face, id(g))] = nm
+        if target_fn == g.entry_face:
+            g.model_tree_name = nm
+            # 세목 탭(예: M10×0.75 EYE-BOLT) 보강
+            if nf.get("screw_size") and not g.is_cavity:
+                tot_l = _smart_drill_depth(g, dims, cone_segs)
+                g.is_mounting = True
+                g.mount_kind = "TAP"
+                g.work_spec = f"{nf['screw_size']}X{round(tot_l):.0f}L"
+            if g.is_cavity or not g.is_engraved:
+                g.port_name = nm
+                face_port_names[(g.entry_face, id(g))] = nm
+        else:
+            if (target_fn, id(g)) not in face_port_names:
+                face_port_names[(target_fn, id(g))] = nm
         bound_cnt += 1
     return bound_cnt
+
+
+def bind_annotation_notes(
+    groups: List[FeatureGroup],
+    dims: Tuple[float, float, float],
+    prt_meta: Dict,
+    face_port_names: Dict[Tuple[str, int], str],
+    cone_segs: Optional[List[ConeSeg]] = None,
+) -> set:
+    """Creo 3D 주석(#Notes / Sld_Notes)을 3D 좌표 → 면 판정 → 1:1 최근접 홀 매칭.
+    모델트리 이름(bind_model_tree_names) 이후에 호출되어, 둘 다 있으면 주석이 최우선 적용된다.
+    반환: annotated_on_face (set of (face, id(group)))
+    """
+    notes: List[Dict] = list(prt_meta.get("annotation_notes", []))
+    valid_notes = [
+        nt for nt in notes
+        if nt.get("point_creo") is not None
+        and nt.get("text", "").strip()
+        and len(nt["text"].strip()) <= 32
+        and len(nt["text"].splitlines()) <= 2
+    ]
+    annotated_on_face: set = set()
+    if not valid_notes:
+        return annotated_on_face
+
+    W, H, D = dims
+    ext = [g for g in groups if g.entry_face != "INTERNAL" and g.segs]
+    if not ext:
+        return annotated_on_face
+
+    def _xform_pt(pt: np.ndarray, cfg: Tuple[int, int, int, float, float, float]) -> np.ndarray:
+        sx, sy, sz, ox, oy, oz = cfg
+        u = (W - (pt[0] - ox)) if sx < 0 else (pt[0] - ox)
+        v = (H - (pt[1] - oy)) if sy < 0 else (pt[1] - oy)
+        w = (D - (pt[2] - oz)) if sz < 0 else (pt[2] - oz)
+        return np.array([u, v, w], dtype=np.float64)
+
+    def _detect_note_face(p_u: np.ndarray) -> Optional[str]:
+        u, v, w = float(p_u[0]), float(p_u[1]), float(p_u[2])
+        if not (-60.0 <= u <= W + 60.0 and -60.0 <= v <= H + 60.0 and -60.0 <= w <= D + 60.0):
+            return None
+        cands = [
+            (abs(v), "TOP"),
+            (abs(v - H), "BOTTOM"),
+            (abs(u), "LEFT"),
+            (abs(u - W), "RIGHT"),
+            (abs(w), "FRONT"),
+            (abs(w - D), "BACK"),
+        ]
+        cands.sort(key=lambda x: x[0])
+        if cands[0][0] <= 1.2:
+            return cands[0][1]
+        return None
+
+    def _eval_cfg(cfg: Tuple[int, int, int, float, float, float]):
+        score = 0.0
+        by_face: Dict[str, List[Tuple[int, str, Tuple[float, float]]]] = defaultdict(list)
+        for ni, nt in enumerate(valid_notes):
+            p_u = _xform_pt(nt["point_creo"], cfg)
+            fn = _detect_note_face(p_u)
+            if not fn:
+                continue
+            by_face[fn].append((ni, nt["text"].strip(), project_to_view(fn, p_u, dims)))
+
+        matched_all: List[Tuple[str, int, str, FeatureGroup]] = []
+        for fn, n_items in by_face.items():
+            cand_groups = [g for g in ext if g.entry_face == fn or fn in g.open_faces]
+            if not cand_groups:
+                continue
+            vw, vh = view_size(fn, dims)
+            non_mnt_cnt = sum(1 for g in cand_groups if not g.is_mounting)
+            pair_d = []
+            for ni, txt, (nx, ny) in n_items:
+                t_norm = _normalize_cav_key(txt)
+                for g in cand_groups:
+                    gx, gy = project_to_view(fn, g.anchor, dims)
+                    max_r = max((s.r for s in g.segs), default=5.0)
+                    dist = math.hypot(gx - nx, gy - ny)
+                    lim = max(max_r + 65.0, 1.0 * max(vw, vh)) if non_mnt_cnt == 1 else (max_r + 45.0)
+                    if dist > lim:
+                        continue
+                    rim_dist = max(0.0, dist - max_r)
+                    is_bolt_penalty = 18.0 if (g.is_mounting or "BOLT" in g.work_spec) else 0.0
+                    cav_match_bonus = 35.0 if (t_norm and g.cavity_file and _normalize_cav_key(g.cavity_file) == t_norm) else 0.0
+                    pair_d.append((rim_dist + is_bolt_penalty - cav_match_bonus, dist, ni, txt, g))
+            pair_d.sort(key=lambda x: (x[0], x[1]))
+            used_ni = set()
+            used_gi = set()
+            for _, dist, ni, txt, g in pair_d:
+                if ni in used_ni or id(g) in used_gi:
+                    continue
+                used_ni.add(ni)
+                used_gi.add(id(g))
+                matched_all.append((fn, ni, txt, g))
+                t_norm = _normalize_cav_key(txt)
+                score += 1000.0 - dist
+                if not g.is_mounting:
+                    score += 80.0
+                if t_norm and g.cavity_file and _normalize_cav_key(g.cavity_file) == t_norm:
+                    score += 200.0
+        return len(matched_all), score, matched_all
+
+    pref_cfgs: List[Tuple[int, int, int, float, float, float]] = []
+    if prt_meta.get("creo_xform"):
+        pref_cfgs.append(tuple(prt_meta["creo_xform"]))
+    for c in [(-1, 1, 1, 0.0, -H, -D), (1, -1, -1, 0.0, 0.0, 0.0), (1, 1, 1, 0.0, 0.0, 0.0)]:
+        if c not in pref_cfgs:
+            pref_cfgs.append(c)
+
+    best_key = (-1, -1e18)
+    best_cfg = pref_cfgs[0]
+    best_matched: List[Tuple[str, int, str, FeatureGroup]] = []
+    tried = set()
+    for cfg in pref_cfgs:
+        tried.add(cfg)
+        n_m, sc, mp = _eval_cfg(cfg)
+        if (n_m, sc) > best_key:
+            best_key = (n_m, sc)
+            best_cfg = cfg
+            best_matched = mp
+
+    if best_key[0] < len(valid_notes):
+        for sx in (1, -1):
+            for sy in (1, -1):
+                for sz in (1, -1):
+                    for ox in (0.0, -W):
+                        for oy in (0.0, -H):
+                            for oz in (0.0, -D):
+                                cfg = (sx, sy, sz, ox, oy, oz)
+                                if cfg in tried:
+                                    continue
+                                tried.add(cfg)
+                                n_m, sc, mp = _eval_cfg(cfg)
+                                if (n_m, sc) > best_key:
+                                    best_key = (n_m, sc)
+                                    best_cfg = cfg
+                                    best_matched = mp
+
+    # PRT 3D 주석의 실제 투영 좌표 저장 (2D에서 원위치 그대로 표기)
+    projected_notes: List[Dict] = []
+    for nt in valid_notes:
+        p_u = _xform_pt(nt["point_creo"], best_cfg)
+        fn = _detect_note_face(p_u)
+        if not fn:
+            continue
+        projected_notes.append({
+            "face": fn,
+            "text": nt["text"].strip(),
+            "xy": project_to_view(fn, p_u, dims),
+            "name": nt["name"],
+        })
+    prt_meta["projected_annot_notes"] = projected_notes
+
+    for fn, _, txt, g in best_matched:
+        face_port_names[(fn, id(g))] = txt
+        annotated_on_face.add((fn, id(g)))
+        if fn == g.entry_face:
+            g.port_name = txt
+            g.annotation_name = txt
+        if g.is_mounting and g.mount_kind == "TAP":
+            g.is_mounting = False
+            g.mount_kind = ""
+
+    if annotated_on_face:
+        prt_meta["bound_annot_note_cnt"] = len(annotated_on_face)
+    return annotated_on_face
+
+
+def _has_opposite_face_machining(
+    g: FeatureGroup,
+    fn: str,
+    dims: Tuple[float, float, float],
+    cone_segs: List[ConeSeg],
+    engraved_on_face: set,
+    annotated_on_face: set,
+) -> bool:
+    """양면 개방 홀의 반대면(fn != g.entry_face)에 실제 가공(각인/주석/PF/PT/M7/카운터보어)이 존재하는지 판별."""
+    if g.entry_face == fn or g.entry_face == "INTERNAL" or g.is_mounting or fn not in g.open_faces:
+        return False
+    if (fn, id(g)) in engraved_on_face or (fn, id(g)) in annotated_on_face:
+        return True
+    if _detect_entry_std_port_on_face(g, fn, dims, max_depth=22.0) is not None:
+        return True
+    if _detect_entry_pt_port_on_face(g, fn, dims, cone_segs) is not None:
+        return True
+    segs_d = []
+    for s in g.segs:
+        d0 = _depth_from_face_3d(s.p0, fn, dims)
+        d1 = _depth_from_face_3d(s.p1, fn, dims)
+        segs_d.append((min(d0, d1), max(d0, d1), s.dia))
+    segs_d.sort(key=lambda x: (x[0], -x[2]))
+    if len(segs_d) >= 2 and segs_d[0][0] <= 0.15 and segs_d[0][1] <= 25.0 and segs_d[0][2] > segs_d[1][2] + 2.0:
+        return True
+    return False
 
 
 def assign_port_names(
@@ -3130,6 +3894,19 @@ def assign_port_names(
     if n_mt > 0:
         prt_meta["bound_model_tree_cnt"] = n_mt
 
+    # 1-6) Creo .prt 3D 주석(#Notes) 매칭 — 모델트리 이름과 둘 다 있으면 주석이 최우선!
+    annotated_on_face = bind_annotation_notes(groups, dims, prt_meta, face_port_names, cone_segs=cone_segs)
+
+    # 1-7) 반대면 실제 가공(각인/주석/PF/PT/M7 PLUG/카운터보어) 집합 산출
+    opp_machined_on_face: set = set()
+    _cone_list = cone_segs or []
+    for g in groups:
+        for fn in g.open_faces:
+            if _has_opposite_face_machining(g, fn, dims, _cone_list, engraved_on_face, annotated_on_face):
+                opp_machined_on_face.add((fn, id(g)))
+    prt_meta["annotated_on_face"] = annotated_on_face
+    prt_meta["opp_machined_on_face"] = opp_machined_on_face
+
     # 2) 미각인 그룹 번호 배정: 취부자리 -> HOLE/TAP, 캐비티 -> 파일명, 그 외 미표기 포트 -> M1, M2, ...
     face_ord = {"TOP": 0, "FRONT": 1, "BOTTOM": 2, "LEFT": 3, "RIGHT": 4, "BACK": 5}
     external = [g for g in groups if g.entry_face != "INTERNAL"]
@@ -3146,8 +3923,17 @@ def assign_port_names(
                 g.port_name = f"M{m_idx}"
         if (g.entry_face, id(g)) not in face_port_names:
             face_port_names[(g.entry_face, id(g))] = g.port_name
-        for fn in g.open_faces:
-            if (fn, id(g)) not in face_port_names:
+    # 반대면 가공 포트(각인/주석/반대면 모델트리명 없는 PF/PT 등)는 진입면명 대신 별도 M# 부여
+    for g in external:
+        for fn in sorted(g.open_faces, key=lambda x: face_ord.get(x, 9)):
+            if fn == g.entry_face:
+                continue
+            if (fn, id(g)) in face_port_names:
+                continue
+            if (fn, id(g)) in opp_machined_on_face and not (fn == "BOTTOM" and g.bottom_oring):
+                m_idx += 1
+                face_port_names[(fn, id(g))] = f"M{m_idx}"
+            else:
                 face_port_names[(fn, id(g))] = g.port_name
     return face_port_names, engraved_on_face
 
@@ -3186,6 +3972,151 @@ def view_size(view: str, dims: Tuple[float, float, float]) -> Tuple[float, float
 # =============================================================================
 # 4. AutoCAD R2004 (AC1018) DXF 생성 (LIMSCO 템플릿 + 반대편 은선 제거 + 가공표 + 표제란)
 # =============================================================================
+_INSTALLED_CAD_FONTS_CACHE: Optional[Tuple[set, set, set]] = None
+
+
+def _get_installed_cad_fonts() -> Tuple[set, set, set]:
+    """AutoCAD LT 2015 Fonts/Support 및 Windows 설치 글꼴 스캔 (캐싱).
+    반환: (shx_set, ttf_files, ttf_families) — 모두 소문자 정규화.
+    """
+    global _INSTALLED_CAD_FONTS_CACHE
+    if _INSTALLED_CAD_FONTS_CACHE is not None:
+        return _INSTALLED_CAD_FONTS_CACHE
+
+    shx_set: set = set()
+    ttf_files: set = set()
+    ttf_families: set = set()
+
+    shx_dirs: List[Path] = [
+        Path(r"C:\Program Files\Autodesk\AutoCAD LT 2015\Fonts"),
+        Path(r"C:\Program Files\Autodesk\AutoCAD LT 2015\Support"),
+    ]
+    pf_autodesk = Path(r"C:\Program Files\Autodesk")
+    if pf_autodesk.exists():
+        for d in pf_autodesk.glob("AutoCAD*"):
+            if (d / "Fonts").exists():
+                shx_dirs.append(d / "Fonts")
+            if (d / "Support").exists():
+                shx_dirs.append(d / "Support")
+    appdata = Path.home() / "AppData" / "Roaming" / "Autodesk"
+    if appdata.exists():
+        for sup in appdata.glob("AutoCAD*/*/*/Support"):
+            shx_dirs.append(sup)
+
+    for d in shx_dirs:
+        if not d.exists():
+            continue
+        for p in d.glob("*.shx"):
+            nm = p.name.lower()
+            shx_set.add(nm)
+            shx_set.add(p.stem.lower())
+
+    win_fonts = Path(r"C:\Windows\Fonts")
+    if win_fonts.exists():
+        for ext in ("*.ttf", "*.ttc", "*.otf", "*.TTF", "*.TTC", "*.OTF"):
+            for p in win_fonts.glob(ext):
+                ttf_files.add(p.name.lower())
+
+    for root in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        try:
+            with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts") as k:
+                n_vals = winreg.QueryInfoKey(k)[1]
+                for i in range(n_vals):
+                    nm, val, _ = winreg.EnumValue(k, i)
+                    if val:
+                        ttf_files.add(Path(str(val)).name.lower())
+                    clean = re.sub(r"\s*\((?:truetype|opentype|all res)\)\s*$", "", str(nm), flags=re.I)
+                    for part in clean.split("&"):
+                        fam = part.strip().lower()
+                        if fam:
+                            ttf_families.add(fam)
+                            for suf in (" bold", " italic", " bold italic", " semilight", " light", " regular", " narrow"):
+                                if fam.endswith(suf):
+                                    ttf_families.add(fam[: -len(suf)].strip())
+        except Exception:
+            pass
+
+    _INSTALLED_CAD_FONTS_CACHE = (shx_set, ttf_files, ttf_families)
+    return _INSTALLED_CAD_FONTS_CACHE
+
+
+def _sanitize_dxf_fonts(doc: ezdxf.document.Drawing) -> int:
+    """DXF 내 모든 TEXTSTYLE 및 MTEXT 인라인 \\f 글꼴이 실제 설치된 글꼴인지 검사하고, 미설치 글꼴은 안전 대체 글꼴로 치환."""
+    shx_set, ttf_files, ttf_families = _get_installed_cad_fonts()
+    fallback_shx = "romans.shx" if "romans.shx" in shx_set else ("txt.shx" if "txt.shx" in shx_set else "")
+    fallback_big = "whgtxt.shx" if "whgtxt.shx" in shx_set else ("whgdtxt.shx" if "whgdtxt.shx" in shx_set else "")
+    fallback_ttf_file = "malgun.ttf" if "malgun.ttf" in ttf_files else ("arial.ttf" if "arial.ttf" in ttf_files else "")
+    fallback_ttf_fam = "Malgun Gothic" if "malgun gothic" in ttf_families else "Arial"
+
+    def _font_token_ok(tok: str) -> bool:
+        t = tok.strip().lower()
+        if not t:
+            return True
+        if t in shx_set or (t + ".shx") in shx_set:
+            return True
+        if t in ttf_files or t in ttf_families:
+            return True
+        return False
+
+    replaced = 0
+    for st in doc.styles:
+        fnt = (st.dxf.font or "").strip()
+        big = (st.dxf.bigfont or "").strip()
+        try:
+            ext_fam, ext_it, ext_bd = st.get_extended_font_data()
+        except Exception:
+            ext_fam, ext_it, ext_bd = ("", False, False)
+        ext_fam_s = (ext_fam or "").strip()
+
+        if ext_fam_s:
+            ext_ok = ext_fam_s.lower() in ttf_families
+            fnt_ttf_ok = bool(fnt) and fnt.lower() in ttf_files
+            if not ext_ok and not fnt_ttf_ok:
+                st.dxf.font = fallback_ttf_file
+                st.dxf.bigfont = ""
+                try:
+                    st.set_extended_font_data(fallback_ttf_fam, italic=False, bold=False)
+                except Exception:
+                    pass
+                replaced += 1
+                continue
+
+        if fnt and not _font_token_ok(fnt):
+            st.dxf.font = fallback_shx
+            replaced += 1
+
+        if big and big.lower() not in shx_set and (big.lower() + ".shx") not in shx_set:
+            st.dxf.bigfont = fallback_big
+            replaced += 1
+
+    def _fix_inline_font(match: re.Match) -> str:
+        nonlocal replaced
+        raw_f = match.group(1).strip()
+        parts = [p.strip() for p in raw_f.split(",") if p.strip()]
+        if parts and all(_font_token_ok(p) for p in parts):
+            return match.group(0)
+        replaced += 1
+        return f"\\f{fallback_ttf_fam}"
+
+    inline_re = re.compile(r"\\f([^|;]+)(?=[|;])")
+    containers = [doc.modelspace()] + list(doc.blocks)
+    seen_e = set()
+    for cont in containers:
+        for e in cont:
+            if e.dxftype() != "MTEXT":
+                continue
+            eh = e.dxf.get("handle", id(e))
+            if eh in seen_e:
+                continue
+            seen_e.add(eh)
+            orig_t = e.text
+            if "\\f" in orig_t:
+                new_t = inline_re.sub(_fix_inline_font, orig_t)
+                if new_t != orig_t:
+                    e.text = new_t
+    return replaced
+
+
 def _load_template_dxf(template_path: Path) -> ezdxf.document.Drawing:
     if template_path.suffix.lower() == ".dwg":
         accore = next((p for p in ACCORE_CANDIDATES if Path(p).exists()), None)
@@ -3413,6 +4344,10 @@ def build_2d_dxf(
     brep_faces: List[BRepFace] = extra_meta.get("brep_faces", [])
     face_port_names: Dict[Tuple[str, int], str] = extra_meta.get("face_port_names", {})
     engraved_on_face: set = extra_meta.get("engraved_on_face", set())
+    annotated_on_face: set = extra_meta.get("annotated_on_face", set())
+    opp_machined_on_face: set = extra_meta.get("opp_machined_on_face", set())
+    projected_annot_notes: List[Dict] = extra_meta.get("projected_annot_notes", [])
+    prt_hole_bboxes_uvw = extra_meta.get("prt_meta", {}).get("prt_hole_bboxes_uvw", [])
     use_tpl = template_path is not None and template_path.exists()
 
     # 각인 바닥 면 2D bbox 캐시 (외곽 평면 각인 내부 루프 필터링용 — 개별 선분이 아닌 면 전체 bbox!)
@@ -3428,6 +4363,9 @@ def build_2d_dxf(
 
     if use_tpl:
         doc = _load_template_dxf(template_path)
+        n_f_fix = _sanitize_dxf_fonts(doc)
+        if n_f_fix > 0:
+            print(f"  [FONT] 템플릿 미설치 글꼴 {n_f_fix}건 자동 대체 완료")
     else:
         doc = ezdxf.new("R2004")
 
@@ -3541,23 +4479,8 @@ def build_2d_dxf(
             segs_d.append((min(d0, d1), max(d0, d1), s.dia))
         segs_d.sort(key=lambda x: (x[0], -x[2]))
 
-        # 진입부 동축 원뿔(PT 5° 테이퍼 나사 등) 검사
-        pt_label = ""
-        for cn in cone_segs:
-            if abs(float(np.dot(cn.axis, g.axis))) < 0.995:
-                continue
-            wv = cn.p0 - g.anchor
-            if float(np.linalg.norm(wv - np.dot(wv, g.axis) * g.axis)) > 0.45:
-                continue
-            dc0 = _depth_from_face_3d(cn.p0, fn, dims)
-            dc1 = _depth_from_face_3d(cn.p1, fn, dims)
-            if min(dc0, dc1) <= 0.2 and 3.0 <= cn.semi_deg <= 8.0:
-                d_nom = 2.0 * min(cn.r0, cn.r1)
-                if 8.0 <= d_nom <= 9.6:    pt_label = "PT1/8"
-                elif 10.2 <= d_nom <= 12.2: pt_label = "PT1/4"
-                elif 13.5 <= d_nom <= 15.8: pt_label = "PT3/8"
-                elif 17.5 <= d_nom <= 20.5: pt_label = "PT1/2"
-                break
+        # 진입부 동축 원뿔(PT 테이퍼 나사 PT1/8~PT1-1/2, semi_deg 1.4°~8.0°) 검사
+        pt_label = _detect_entry_pt_port_on_face(g, fn, dims, cone_segs) or ""
 
         if pt_label and segs_d:
             # PT 나사 진입 뒤 반대편 대구경 캐비티(D > 16) 직전까지의 국부 드릴 깊이·최소 직경
@@ -3570,26 +4493,65 @@ def build_2d_dxf(
             if local_segs:
                 loc_l = max(x[1] for x in local_segs)
                 loc_d = min(x[2] for x in local_segs)
+                prt_res_pt = _resolve_prt_hole_depth_for_face(g, fn, loc_d, loc_l, dims, prt_hole_bboxes_uvw)
+                if prt_res_pt is not None:
+                    len_pt = "THRU" if prt_res_pt[0] else f"{round(prt_res_pt[1]):.0f}L"
+                    return f"Ø{_fd(loc_d)}X{len_pt},{pt_label}"
                 return f"Ø{_fd(loc_d)}X{round(loc_l):.0f}L,{pt_label}"
             return pt_label
 
-        # 1SH10 또는 일반 캐비티 반대면에 표준 PF/M7 PLUG 포트가 있는 양면 관통홀 (예: 41018 P1, 41062 G1~G8, 41017 GA/GB)
-        if g.is_1sh10 or g.is_cavity:
-            opp_std = _detect_entry_std_port_on_face(g, fn, dims, max_depth=22.0)
-            if opp_std is not None:
-                if g.is_1sh10:
-                    _, core_d_o = _group_total_len_and_core(g)
-                    tot_l_o = _smart_drill_depth(g, dims, cone_segs)
-                    len_s_o = "THRU" if g.thru else f"{round(tot_l_o):.0f}L"
-                    return f"Ø{_fd(core_d_o)}X{len_s_o},{opp_std[1]}"
-                split_opp = _cavity_split_vs_opposite_port(g, dims, cone_segs)
-                if split_opp is not None:
-                    _, _, opp_d_o, opp_l_o, opp_lbl_o = split_opp
-                    return f"Ø{_fd(opp_d_o)}X{round(opp_l_o):.0f}L,{opp_lbl_o}"
+        # 표준 PF/M7 PLUG 반대면 가공 (캐비티/1SH10뿐 아니라 양면 표준 포트 관통홀 포함)
+        opp_std = _detect_entry_std_port_on_face(g, fn, dims, max_depth=22.0)
+        if opp_std is not None:
+            if g.is_1sh10:
                 _, core_d_o = _group_total_len_and_core(g)
                 tot_l_o = _smart_drill_depth(g, dims, cone_segs)
                 len_s_o = "THRU" if g.thru else f"{round(tot_l_o):.0f}L"
                 return f"Ø{_fd(core_d_o)}X{len_s_o},{opp_std[1]}"
+            if g.is_cavity:
+                split_opp = _cavity_split_vs_opposite_port(g, dims, cone_segs)
+                if split_opp is not None:
+                    _, _, opp_d_o, opp_l_o, opp_lbl_o = split_opp
+                    prt_res_o = _resolve_prt_hole_depth_for_face(g, fn, opp_d_o, opp_l_o, dims, prt_hole_bboxes_uvw)
+                    if prt_res_o is not None:
+                        len_o = "THRU" if prt_res_o[0] else f"{round(prt_res_o[1]):.0f}L"
+                        return f"Ø{_fd(opp_d_o)}X{len_o},{opp_lbl_o}"
+                    return f"Ø{_fd(opp_d_o)}X{round(opp_l_o):.0f}L,{opp_lbl_o}"
+            # 반대면 단조 감소 진입 구간 깊이/최소직경 산출 + 118° 날끝 보정
+            if segs_d:
+                loc_segs = [segs_d[0]]
+                prev_d = segs_d[0][2]
+                for seg_it in segs_d[1:]:
+                    if seg_it[2] > prev_d + 0.35:
+                        break
+                    loc_segs.append(seg_it)
+                    prev_d = seg_it[2]
+                if len(loc_segs) == len(segs_d) and g.thru:
+                    _, core_d_o = _group_total_len_and_core(g)
+                    return f"Ø{_fd(core_d_o)}XTHRU,{opp_std[1]}"
+                opp_d_o = min(x[2] for x in loc_segs)
+                opp_l_o = max(x[1] for x in loc_segs)
+                for cn in cone_segs:
+                    if abs(float(np.dot(cn.axis, g.axis))) < 0.995:
+                        continue
+                    wv = cn.p0 - g.anchor
+                    if float(np.linalg.norm(wv - np.dot(wv, g.axis) * g.axis)) > 0.45:
+                        continue
+                    if 45.0 <= cn.semi_deg <= 70.0:
+                        oc0 = _depth_from_face_3d(cn.p0, fn, dims)
+                        oc1 = _depth_from_face_3d(cn.p1, fn, dims)
+                        lo_o, hi_o = min(oc0, oc1), max(oc0, oc1)
+                        if abs(lo_o - opp_l_o) <= 0.5 and (hi_o - opp_l_o) <= 0.45 * opp_d_o + 0.8:
+                            opp_l_o = max(opp_l_o, hi_o)
+                prt_res_o = _resolve_prt_hole_depth_for_face(g, fn, opp_d_o, opp_l_o, dims, prt_hole_bboxes_uvw)
+                if prt_res_o is not None:
+                    len_o = "THRU" if prt_res_o[0] else f"{round(prt_res_o[1]):.0f}L"
+                    return f"Ø{_fd(opp_d_o)}X{len_o},{opp_std[1]}"
+                return f"Ø{_fd(opp_d_o)}X{round(opp_l_o):.0f}L,{opp_std[1]}"
+            _, core_d_o = _group_total_len_and_core(g)
+            tot_l_o = _smart_drill_depth(g, dims, cone_segs)
+            len_s_o = "THRU" if g.thru else f"{round(tot_l_o):.0f}L"
+            return f"Ø{_fd(core_d_o)}X{len_s_o},{opp_std[1]}"
 
         # 진입부 스팟페이스/카운터보어 (예: BACK B1: Ø32×2.7L + Ø18XTHRU)
         if len(segs_d) >= 2 and segs_d[0][0] <= 0.15 and segs_d[0][2] > segs_d[1][2] + 2.0:
@@ -3607,17 +4569,17 @@ def build_2d_dxf(
             for g in groups:
                 if g.entry_face != "BOTTOM" and g.bottom_oring and g not in fgs:
                     fgs.append(g)
-        # 반대면 개방 포트 중 해당 면에 3D 각인이 직접 있는 가공부(LEFT E1, BACK B1 등) 누락 없이 포함!
+        # 반대면 개방 포트 중 각인/주석/표준포트/카운터보어 가공이 존재하는 가공부 누락 없이 포함!
         for g in groups:
             if g.entry_face != fn and g.entry_face != "INTERNAL" and not g.is_mounting:
-                if (fn, id(g)) in engraved_on_face and g not in fgs:
+                if ((fn, id(g)) in engraved_on_face or (fn, id(g)) in opp_machined_on_face) and g not in fgs:
                     fgs.append(g)
         if not fgs:
             return []
         by_spec: Dict[str, List[str]] = defaultdict(list)
         spec_order: List[str] = []
         for g in fgs:
-            if g.entry_face != fn and (fn, id(g)) in engraved_on_face:
+            if g.entry_face != fn and ((fn, id(g)) in engraved_on_face or (fn, id(g)) in opp_machined_on_face):
                 sp = _build_opposite_face_spec(g, fn)
             else:
                 sp = g.work_spec or g.spec_label
@@ -3665,39 +4627,67 @@ def build_2d_dxf(
         h_tot = len(flat) * (h_mm * 1.78)
         return (w_mm, h_tot)
 
+    # 제3각법 6면 + 상/하/좌/우 누진치수 + 작업지시서 실측 기준 양방향 LAYOUT 자동 크기 조절 (축소/확대 모두 지원)
     work_lines_by_face: Dict[str, List[str]] = {
         fn: _build_face_work_lines(fn) for fn in ["TOP", "FRONT", "BOTTOM", "LEFT", "RIGHT", "BACK"]
     }
-    front_txt_w, front_txt_h = _measure_mtext_mm(work_lines_by_face["FRONT"], h_mm=7.0)
-    front_box_w = max(160.0, front_txt_w + 28.0) if front_txt_w > 0 else 0.0
-    front_box_h = max(42.0, front_txt_h + 26.0) if front_txt_h > 0 else 0.0
-    top_txt_w, _ = _measure_mtext_mm(work_lines_by_face["TOP"], h_mm=7.0)
-    bot_txt_w, _ = _measure_mtext_mm(work_lines_by_face["BOTTOM"], h_mm=7.0)
-    _, left_txt_h = _measure_mtext_mm(work_lines_by_face["LEFT"], h_mm=7.0)
-    _, right_txt_h = _measure_mtext_mm(work_lines_by_face["RIGHT"], h_mm=7.0)
-    _, back_txt_h = _measure_mtext_mm(work_lines_by_face["BACK"], h_mm=7.0)
-
-    # 제3각법 6면 + 상/하/좌/우 누진치수 + 작업지시서 실측 기준 LAYOUT 자동 크기 조절
-    gap = max(92.0, round(0.68 * max(W, H, D), 0))
-    gap_top = max(gap, front_box_h + 46.0 if front_box_h > 0 else gap)
-    gap_bot = max(gap, max(left_txt_h, right_txt_h, back_txt_h) + 56.0)
+    tpl_scale = max(0.35, min(3.0, max((2.0 * W + 2.0 * D) / 380.0, (H + 2.0 * D) / 260.0))) if use_tpl else 1.0
+    sc_ui = 1.0
+    work_txt_h = 7.0
+    note_txt_h = 4.0
+    box_pad_x = 14.0
+    box_pad_y = 12.0
+    front_box_w = 0.0
+    front_box_h = 0.0
+    gap = 92.0
+    gap_top = 92.0
+    gap_bot = 92.0
     left_dim_m = 46.0
-    left_box_overhang = max(0.0, (front_box_w + 34.0) - (D + gap)) if front_box_w > 0 else 0.0
-    core_w = D + gap + W + gap + D + gap + W + 44.0
-    right_work_over = max(0.0, (max(top_txt_w, bot_txt_w) + 50.0) - (gap + D + gap + W + 44.0))
-    views_total_w = left_dim_m + left_box_overhang + core_w + right_work_over
-    views_total_h = 34.0 + D + gap_bot + H + gap_top + D + 44.0
+    left_box_overhang = 0.0
+    views_total_w = 0.0
+    views_total_h = 0.0
 
-    tpl_scale = 1.0
+    n_iters = 3 if use_tpl else 1
+    for _ in range(n_iters):
+        sc_ui = tpl_scale if tpl_scale < 1.0 else min(1.25, 1.0 + (tpl_scale - 1.0) * 0.30)
+        sc_ui = max(0.40, sc_ui)
+        work_txt_h = round(max(2.6, min(9.0, 7.0 * sc_ui)), 1)
+        note_txt_h = round(max(2.0, min(5.5, 4.0 * sc_ui)), 1)
+        box_pad_x = round(14.0 * sc_ui, 1)
+        box_pad_y = round(12.0 * sc_ui, 1)
+
+        front_txt_w, front_txt_h = _measure_mtext_mm(work_lines_by_face["FRONT"], h_mm=work_txt_h)
+        front_box_w = max(85.0 * sc_ui, front_txt_w + 2.0 * box_pad_x) if front_txt_w > 0 else 0.0
+        front_box_h = max(24.0 * sc_ui, front_txt_h + 2.0 * box_pad_y) if front_txt_h > 0 else 0.0
+        top_txt_w, _ = _measure_mtext_mm(work_lines_by_face["TOP"], h_mm=work_txt_h)
+        bot_txt_w, _ = _measure_mtext_mm(work_lines_by_face["BOTTOM"], h_mm=work_txt_h)
+        _, left_txt_h = _measure_mtext_mm(work_lines_by_face["LEFT"], h_mm=work_txt_h)
+        _, right_txt_h = _measure_mtext_mm(work_lines_by_face["RIGHT"], h_mm=work_txt_h)
+        _, back_txt_h = _measure_mtext_mm(work_lines_by_face["BACK"], h_mm=work_txt_h)
+
+        gap = round(max(44.0 * sc_ui + 16.0, 0.58 * max(W, H, D)), 1)
+        gap_top = max(gap, front_box_h + 34.0 * sc_ui if front_box_h > 0 else gap)
+        gap_bot = max(gap, max(left_txt_h, right_txt_h, back_txt_h) + 42.0 * sc_ui)
+        left_dim_m = round(38.0 * sc_ui, 1)
+        left_box_overhang = max(0.0, (front_box_w + 24.0 * sc_ui) - (D + gap)) if front_box_w > 0 else 0.0
+        core_w = D + gap + W + gap + D + gap + W + 36.0 * sc_ui
+        right_work_over = max(0.0, (max(top_txt_w, bot_txt_w) + 40.0 * sc_ui) - (gap + D + gap + W + 36.0 * sc_ui))
+        views_total_w = left_dim_m + left_box_overhang + core_w + right_work_over
+        views_total_h = 26.0 * sc_ui + D + gap_bot + H + gap_top + D + 34.0 * sc_ui
+
+        if use_tpl:
+            avail_w = (TPL_INNER["x1"] - TPL_INNER["x0"]) - 36.0
+            avail_h = (TPL_INNER["y1"] - TPL_INNER["y0"]) - 36.0
+            req_sc_w = views_total_w / (avail_w * 0.84)
+            req_sc_h = views_total_h / (avail_h * 0.84)
+            # 우하단 표제란 상단과 RIGHT/BACK 하단 작업지시서 회피를 위한 최소 스케일 여유 반영
+            need_tb_h = (max(right_txt_h, back_txt_h) + 18.0 * sc_ui) - (D + gap_bot)
+            req_sc_tb = (views_total_h + need_tb_h) / (avail_h * 0.84) if need_tb_h > 0 else 0.0
+            tpl_scale = round(max(0.35, min(3.5, max(req_sc_w, req_sc_h, req_sc_tb))), 3)
+
     if use_tpl:
-        # 도곽 내곽선 기준 자동 스케일 산출 (매니폴드 크기·작업지시서 박스에 맞춰 자동 조절!)
-        avail_w = (TPL_INNER["x1"] - TPL_INNER["x0"]) - 36.0
-        avail_h = (TPL_INNER["y1"] - TPL_INNER["y0"]) - 36.0
-        # 표제란/리비전표 공간까지 감안해 필요 시 자동 확대
-        req_sc_w = views_total_w / avail_w
-        req_sc_h = views_total_h / avail_h
-        tpl_scale = max(1.0, req_sc_w, req_sc_h)
-        if tpl_scale > 1.001:
+        doc.header["$LTSCALE"] = round(max(3.0, 10.0 * sc_ui), 1)
+        if abs(tpl_scale - 1.0) > 0.001:
             ax, ay = TPL_SHEET["x0"], TPL_SHEET["y0"]
             for e in list(msp):
                 if e.dxftype() == "INSERT" and e.dxf.name.upper() == "LAYOUT":
@@ -3717,13 +4707,15 @@ def build_2d_dxf(
         def sy(y: float) -> float:
             return TPL_SHEET["y0"] + (y - TPL_SHEET["y0"]) * tpl_scale
 
-        in_x0, in_x1 = sx(TPL_INNER["x0"]) + 18.0, sx(TPL_INNER["x1"]) - 18.0
-        in_y0, in_y1 = sy(TPL_INNER["y0"]) + 18.0, sy(TPL_INNER["y1"]) - 20.0
+        in_pad_x = 18.0 * min(1.0, tpl_scale)
+        in_pad_y = 18.0 * min(1.0, tpl_scale)
+        in_x0, in_x1 = sx(TPL_INNER["x0"]) + in_pad_x, sx(TPL_INNER["x1"]) - in_pad_x
+        in_y0, in_y1 = sy(TPL_INNER["y0"]) + in_pad_y, sy(TPL_INNER["y1"]) - in_pad_y
         slack_x = max(0.0, (in_x1 - in_x0) - views_total_w)
         slack_y = max(0.0, (in_y1 - in_y0) - views_total_h)
         ox_left = round(in_x0 + left_dim_m + left_box_overhang + slack_x * 0.45, 1)
         # BACK 하단 지시서가 우하단 표제란과 겹치지 않도록 하단 기준선 확보
-        oy_bot = round(in_y0 + 34.0 + slack_y * 0.45, 1)
+        oy_bot = round(in_y0 + 24.0 * sc_ui + slack_y * 0.45, 1)
         sheet_name = "LIMSCO-41088"
     else:
         margin = 30.0
@@ -4449,7 +5441,18 @@ def build_2d_dxf(
             msp.add_line((vx0 + a2[0], vy0 + a2[1]), (vx0 + b2[0], vy0 + b2[1]), dxfattribs={"layer": "각인"})
             n_eng_drawn += 1
 
-        # 7) 해당 면에 개방된 모든 피처 그룹 — 3D 미표기 포트(M1..)/캐비티/취부홀(HOLE/TAP)만 노랑 MTEXT(h=4.0) 표기!
+        # ⑥-2 Creo 3D 주석(#Notes) 원위치 그대로 투영 (노랑 MTEXT, note_txt_h 비례)
+        for pn in projected_annot_notes:
+            if pn.get("face") != vname:
+                continue
+            px_n, py_n = pn["xy"]
+            mt_n = msp.add_mtext(
+                pn["text"],
+                dxfattribs={"layer": "주서", "color": 2, "char_height": note_txt_h, "style": "Standard"},
+            )
+            mt_n.set_location((vx0 + px_n, vy0 + py_n), attachment_point=7)  # BOTTOM_LEFT
+
+        # 7) 해당 면에 개방된 모든 피처 그룹 — 3D 미표기 포트(M1..)/캐비티만 노랑 MTEXT(note_txt_h) 표기!
         view_groups = [
             g for g in groups
             if (vname in g.open_faces)
@@ -4457,39 +5460,32 @@ def build_2d_dxf(
             or (vname == "BOTTOM" and g.bottom_oring)
         ]
         placed_tags: List[Tuple[float, float]] = []
-        mount_tagged_cnt: Dict[str, int] = defaultdict(int)
         for g in view_groups:
             if g.entry_face == "INTERNAL":
                 continue
-            # 비진입면(예: BACK)에서 관통 취부홀 중복 태그 생략
-            if g.is_mounting and g.entry_face != vname:
+            # HOLE / TAP 가공은 뷰 위 노랑 주석 없이 지시선에 관경 또는 TAP 치수만 기입
+            if g.is_mounting and g.mount_kind in ("HOLE", "TAP"):
                 continue
-            # 이미 3D 각인이 해당 면에 존재하는 포트는 중복 라벨 생략!
-            if g.is_engraved and (vname, id(g)) in face_port_names and g.entry_face == vname:
+            # 3D 음각 각인이 해당 면(vname)에 직접 있으면 중복 라벨 생략
+            if (vname, id(g)) in engraved_on_face:
                 continue
-            if g.is_engraved and vname in g.open_faces and (vname, id(g)) in face_port_names:
+            # PRT 3D 주석(#Notes)이 해당 면(vname)에 이미 원위치 투영됐으면 중복 라벨 생략
+            if (vname, id(g)) in annotated_on_face:
                 continue
-            if g.entry_face != vname and (vname, id(g)) in face_port_names and g.entry_face != vname:
-                # 반대면 자체 각인(예: BACK의 B1, LEFT의 E1)이 이미 있음
+            # 반대면 단순 관통 출구(반대면 가공·오링홈·주석 없음)는 중복 라벨 생략
+            if g.entry_face != vname and (vname, id(g)) not in opp_machined_on_face and not (vname == "BOTTOM" and g.bottom_oring):
                 continue
             lbl = _group_port_label(vname, g)
-            # 동일 면 취부홀(HOLE/TAP)이 4개 이상일 때는 최대 2곳(좌상/우하 대표)만 노랑 태그로 깔끔히 표시!
-            if g.is_mounting and g.mount_kind in ("HOLE", "TAP"):
-                same_cnt = sum(1 for gg in view_groups if gg.entry_face == vname and gg.is_mounting and gg.mount_kind == g.mount_kind)
-                if same_cnt >= 4:
-                    mount_tagged_cnt[g.mount_kind] += 1
-                    if mount_tagged_cnt[g.mount_kind] not in (1, same_cnt):
-                        continue
             p_2d = project_to_view(vname, g.anchor, dims)
             max_r = max((s.r for s in g.segs), default=5.0)
-            tx = vx0 + p_2d[0] + min(max_r + 1.8, 8.5)
-            ty = vy0 + p_2d[1] + 2.0
+            tx = vx0 + p_2d[0] + min(max_r + 1.8 * sc_ui, 8.5 * sc_ui)
+            ty = vy0 + p_2d[1] + 2.0 * sc_ui
             for _ in range(8):
-                if all(math.hypot(tx - px, ty - py) > 10.0 for px, py in placed_tags):
+                if all(math.hypot(tx - px, ty - py) > 2.4 * note_txt_h for px, py in placed_tags):
                     break
-                ty -= 5.5
+                ty -= 1.4 * note_txt_h
             placed_tags.append((tx, ty))
-            mt = msp.add_mtext(lbl, dxfattribs={"layer": "주서", "color": 2, "char_height": 4.0, "style": "Standard"})
+            mt = msp.add_mtext(lbl, dxfattribs={"layer": "주서", "color": 2, "char_height": note_txt_h, "style": "Standard"})
             mt.set_location((tx, ty), attachment_point=4)  # MIDDLE_LEFT
 
         # 8) 우상단 (0, 0) 영점 기준 누진치수
@@ -4533,8 +5529,10 @@ def build_2d_dxf(
     # =========================================================================
     # 2단계: 도면 전체 동일 크기의 누진치수 글자 높이 자동 결정 후 6뷰 일괄 작도
     # =========================================================================
-    min_dim_h = round(max(3.5, 3.0 * tpl_scale), 1)
-    dim_h_cands = [h for h in (6.5, 5.5, 5.0, 4.5, 4.0, 3.5) if h >= min_dim_h]
+    max_dim_h = round(max(2.5, min(7.5, 6.5 * sc_ui)), 1)
+    min_dim_h = round(max(2.0, 3.0 * sc_ui), 1)
+    _base_cands = [max_dim_h] + [8.0, 7.0, 6.5, 5.5, 5.0, 4.5, 4.0, 3.5, 3.0, 2.5, 2.0]
+    dim_h_cands = sorted(set(h for h in _base_cands if min_dim_h <= h <= max_dim_h), reverse=True)
     if not dim_h_cands:
         dim_h_cands = [min_dim_h]
 
@@ -4597,12 +5595,14 @@ def build_2d_dxf(
         dim_txt_h = best_h
 
     ord_override["dimtxt"] = dim_txt_h
-    ord_override["dimgap"] = max(0.6, round(0.16 * dim_txt_h, 2))
-    ord_override["dimexe"] = max(1.0, round(0.25 * dim_txt_h, 2))
-    x_top_off = max(13.0, 3.0 * dim_txt_h)
-    x_bot_off = max(11.0, 2.5 * dim_txt_h)
-    y_right_off = max(8.5, 1.8 * dim_txt_h)
-    y_left_off = max(10.0, 2.2 * dim_txt_h)
+    ord_override["dimgap"] = max(0.5, round(0.16 * dim_txt_h, 2))
+    ord_override["dimexe"] = max(0.8, round(0.25 * dim_txt_h, 2))
+    ord_override["dimasz"] = round(max(1.2, 2.5 * sc_ui), 2)
+    ord_override["dimexo"] = round(max(0.5, 1.0 * sc_ui), 2)
+    x_top_off = max(8.5 * sc_ui, 3.0 * dim_txt_h)
+    x_bot_off = max(7.0 * sc_ui, 2.5 * dim_txt_h)
+    y_right_off = max(5.5 * sc_ui, 1.8 * dim_txt_h)
+    y_left_off = max(6.5 * sc_ui, 2.2 * dim_txt_h)
 
     def _style_ord_dim_block(dim_obj, meas_val: float, side: str):
         """빨강 선(color=1) + 수평 노랑 문자(color=2, rot=0°, 도면 동일 h=dim_txt_h) + 정확한 소수점."""
@@ -4647,13 +5647,13 @@ def build_2d_dxf(
         else:
             ux, uy = vx_l / ln_l, vy_l / ln_l
         nx, ny = -uy, ux
-        asz = max(2.2, 0.52 * dim_h)
+        asz = max(1.4, 0.52 * dim_h)
         aw = asz * 0.22
         b1 = (tip_x + ux * asz + nx * aw, tip_y + uy * asz + ny * aw)
         b2 = (tip_x + ux * asz - nx * aw, tip_y + uy * asz - ny * aw)
         msp.add_solid([(tip_x, tip_y), b1, b2, b2], dxfattribs={"layer": "DIM", "color": 1})
         msp.add_line((tip_x, tip_y), (knee_x, knee_y), dxfattribs={"layer": "DIM", "color": 1})
-        land_len = max(3.5, 0.85 * dim_h)
+        land_len = max(2.2, 0.85 * dim_h)
         if exit_side == "LEFT":
             land_x = knee_x - land_len
             tx_m, ap_m = land_x - 0.8, 6  # MIDDLE_RIGHT
@@ -4757,13 +5757,13 @@ def build_2d_dxf(
             has_right_dim = bool(y_right_raw)
             if not has_left_dim:
                 exit_side = "LEFT"
-                knee_x = vx0 - max(10.0, 2.2 * dim_txt_h)
+                knee_x = vx0 - max(6.5 * sc_ui, 2.2 * dim_txt_h)
             elif not has_right_dim:
                 exit_side = "RIGHT"
-                knee_x = ox_tr + max(10.0, 2.2 * dim_txt_h)
+                knee_x = ox_tr + max(6.5 * sc_ui, 2.2 * dim_txt_h)
             else:
                 exit_side = "LEFT"
-                knee_x = vx0 - y_left_off - max(14.0, 3.0 * dim_txt_h)
+                knee_x = vx0 - y_left_off - max(9.0 * sc_ui, 3.0 * dim_txt_h)
 
             by_spec: Dict[Tuple[str, str], List[FeatureGroup]] = defaultdict(list)
             for mg in mnt_groups:
@@ -4779,7 +5779,7 @@ def build_2d_dxf(
             used_ys: List[float] = []
 
             def _alloc_y(y_pref: float) -> float:
-                min_gap = max(1.8 * dim_txt_h, 6.5)
+                min_gap = max(1.8 * dim_txt_h, 4.0 * sc_ui)
                 if all(abs(y_pref - uy) >= min_gap for uy in used_ys):
                     used_ys.append(y_pref)
                     return y_pref
@@ -4807,7 +5807,7 @@ def build_2d_dxf(
                     dias_u = sorted(set(round(s.dia, 2) for s in rep.segs), reverse=True)
                     if len(dias_u) >= 2:
                         cb_d, in_d = dias_u[0], dias_u[-1]
-                        dy_sep = max(10.0, 2.4 * dim_txt_h)
+                        dy_sep = max(5.5 * sc_ui, 2.4 * dim_txt_h)
                         y_top = _alloc_y(cy_h + 0.5 * dy_sep)
                         y_bot = _alloc_y(cy_h - 0.5 * dy_sep)
                         _add_callout_leader(cx_h, cy_h, cb_d * 0.5, knee_x, y_top, exit_side, f"Ø{_fmt_dia_num(cb_d)}", dim_txt_h)
@@ -5095,26 +6095,28 @@ def build_2d_dxf(
     #   평면(TOP): 우측 / 정면(FRONT): 좌상단 녹색 박스+지시선 / 저면(BOTTOM): 우측
     #   좌측면(LEFT), 우측면(RIGHT), 배면(BACK): 하단
     # =========================================================================
-    def _add_work_mtext(lines_f: List[str], x_pos: float, y_pos: float, h: float = 7.0):
+    def _add_work_mtext(lines_f: List[str], x_pos: float, y_pos: float, h: Optional[float] = None):
         if not lines_f:
             return
+        h_use = work_txt_h if h is None else h
         txt_m = "\\P".join(ln.replace("\n", "\\P") for ln in lines_f)
-        mt = msp.add_mtext(txt_m, dxfattribs={"layer": "주서", "color": 2, "char_height": h, "style": "Standard"})
+        mt = msp.add_mtext(txt_m, dxfattribs={"layer": "주서", "color": 2, "char_height": h_use, "style": "Standard"})
         mt.set_location((x_pos, y_pos), attachment_point=1)  # TOP_LEFT
 
     # 1) 평면(TOP) — 우측
-    tx_top, ty_top = pos["TOP"][0] + W + 36.0, pos["TOP"][1] + D - 2.0
+    right_work_off = max(18.0 * sc_ui, y_right_off + 2.8 * dim_txt_h)
+    tx_top, ty_top = pos["TOP"][0] + W + right_work_off, pos["TOP"][1] + D - 2.0 * sc_ui
     _add_work_mtext(work_lines_by_face["TOP"], tx_top, ty_top)
 
     # 2) 정면(FRONT) — 좌상단 녹색(color=3) 박스 + 지시선 (글자 절대 박스 이탈 금지!)
     if work_lines_by_face["FRONT"]:
         fx0, fy0 = pos["FRONT"]
         # 항상 실측 폭(front_box_w) 그대로 유지, TOP 좌측 경계 및 X 치수선과 분리!
-        box_x1 = min(pos["TOP"][0] - 28.0, fx0 - 20.0)
+        box_x1 = min(pos["TOP"][0] - max(14.0 * sc_ui, 2.0 * dim_txt_h), fx0 - max(12.0 * sc_ui, 1.8 * dim_txt_h))
         box_x0 = box_x1 - front_box_w
-        box_y0 = fy0 + H + 38.0
+        box_y0 = fy0 + H + max(18.0 * sc_ui, x_top_off + 2.2 * dim_txt_h)
         box_y1 = box_y0 + front_box_h
-        top_ceiling = pos["TOP"][1] + D + 14.0
+        top_ceiling = pos["TOP"][1] + D + 10.0 * sc_ui
         if box_y1 > top_ceiling:
             box_y1 = top_ceiling
             box_y0 = box_y1 - front_box_h
@@ -5125,19 +6127,20 @@ def build_2d_dxf(
         )
         # 박스 우하단 -> FRONT 좌상단 모서리 녹색 지시선
         msp.add_line(
-            (box_x1 - min(8.0, front_box_w * 0.08), box_y0),
+            (box_x1 - min(8.0 * sc_ui, front_box_w * 0.08), box_y0),
             (fx0, fy0 + H),
             dxfattribs={"layer": "외형", "color": 3},
         )
-        _add_work_mtext(work_lines_by_face["FRONT"], box_x0 + 14.0, box_y1 - 12.0)
+        _add_work_mtext(work_lines_by_face["FRONT"], box_x0 + box_pad_x, box_y1 - box_pad_y)
 
     # 3) 저면(BOTTOM) — 우측
-    tx_bot, ty_bot = pos["BOTTOM"][0] + W + 36.0, pos["BOTTOM"][1] + D - 2.0
+    tx_bot, ty_bot = pos["BOTTOM"][0] + W + right_work_off, pos["BOTTOM"][1] + D - 2.0 * sc_ui
     _add_work_mtext(work_lines_by_face["BOTTOM"], tx_bot, ty_bot)
 
     # 4) 좌측면(LEFT), 우측면(RIGHT), 배면(BACK) — 하단 (하단 X 치수선 존재 시 자동 이격)
+    bot_work_off = max(6.0 * sc_ui, 1.6 * work_txt_h)
     for fn_b in ("LEFT", "RIGHT", "BACK"):
-        _add_work_mtext(work_lines_by_face[fn_b], pos[fn_b][0] - 4.0, pos[fn_b][1] - 11.0 - bot_x_offset_by_view[fn_b])
+        _add_work_mtext(work_lines_by_face[fn_b], pos[fn_b][0] - 4.0 * sc_ui, pos[fn_b][1] - bot_work_off - bot_x_offset_by_view[fn_b])
 
     # =========================================================================
     # 표제란 기입 (LCD-CHS-26-41088.dwg 실측 셀 위치 — MTEXT, layer="주서", Standard)
@@ -5163,6 +6166,7 @@ def build_2d_dxf(
         msp.add_lwpolyline([(tb_x, tb_y), (tb_x + tb_w, tb_y), (tb_x + tb_w, tb_y + tb_h), (tb_x, tb_y + tb_h)], close=True, dxfattribs={"layer": "외형"})
         msp.add_mtext(f"{title}\\P{dwg_no}\\P{material} / {author} / {today}", dxfattribs={"layer": "주서", "char_height": 5.0, "style": "Standard"}).set_location((tb_x + 10.0, tb_y + tb_h - 6.0), attachment_point=1)
 
+    _sanitize_dxf_fonts(doc)
     out_dxf.parent.mkdir(parents=True, exist_ok=True)
     doc.saveas(str(out_dxf))
     tpl_info = f"템플릿 {template_path.name} (scale {tpl_scale:.2f})" if use_tpl else f"자체 도곽 {sheet_name}"
@@ -5432,16 +6436,22 @@ def resolve_step_from_input(inp: Path, force_creo: bool = False) -> Path:
                 break
     if not Path(CREO_BAT).exists():
         raise FileNotFoundError(f"대응 STEP이 없으며 Creo 실행 파일을 찾을 수 없습니다: {CREO_BAT}")
-    # ASCII 스테이징에서 Creo 7.0으로 STEP 내보내기 (종료 확인 대화상자 비블로킹 처리)
+    # ASCII 스테이징 캐시 재사용 (이미 입력 PRT보다 최신 추출본이 존재하면 Creo 재실행 생략)
     STAGE_PRT.mkdir(parents=True, exist_ok=True)
+    cached_stp = STAGE_PRT / f"{stem_base}_latest.stp"
+    if (not force_creo) and cached_stp.exists() and cached_stp.stat().st_size > 10000:
+        if cached_stp.stat().st_mtime >= inp.stat().st_mtime - 1.0:
+            print(f"[INFO] 스테이징 최신 STEP 캐시 재사용: {cached_stp.name}")
+            return cached_stp
+
+    # ASCII 스테이징에서 Creo 7.0으로 STEP 내보내기 (시작 크래시 대비 최대 2회 자동 재시도)
     s_prt = STAGE_PRT / "model.prt.1"
     s_stp = STAGE_PRT / "model.stp"
     shutil.copy2(inp, s_prt)
-    if s_stp.exists():
-        s_stp.unlink()
     cfg = f"template_solidpart {TEMPLATE_PRT}\nfile_open_default_folder working_directory\ntrail_dir {STAGE_PRT}\n"
     (STAGE_PRT / "config.pro").write_text(cfg, encoding="utf-8")
-    trail = f"""!trail file version No. 1961
+    trail = """!trail file version No. 1961
+!Creo  TM  7.0  (c) 2020 by PTC Inc.  All Rights Reserved.
 ~ Command `ProCmdModelOpen` 
 ~ Input `file_open` `Inputname` `model.prt.1`
 ~ Activate `file_open` `Open`
@@ -5454,53 +6464,68 @@ def resolve_step_from_input(inp: Path, force_creo: bool = False) -> Path:
 ~ Activate `Message Dialog: Warning` `OK`
 """
     (STAGE_PRT / "export.txt").write_text(trail, encoding="utf-8")
-    proc = subprocess.Popen(
-        [CREO_BAT, "-g:no_graphics", "-i:rpc_input", "export.txt"],
-        cwd=str(STAGE_PRT),
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    last_sz = -1
-    stable_cnt = 0
     done_ok = False
-    deadline = time.time() + 120.0
-    while time.time() < deadline:
+    for attempt in range(1, 4):
         if s_stp.exists():
-            sz = s_stp.stat().st_size
-            if sz > 10000:
-                if sz == last_sz:
-                    stable_cnt += 1
-                else:
-                    stable_cnt = 0
-                    last_sz = sz
-                if stable_cnt >= 2:
-                    try:
-                        with s_stp.open("rb") as fh:
-                            fh.seek(max(0, sz - 512))
-                            tail = fh.read()
-                        if b"END-ISO-10303-21;" in tail:
-                            done_ok = True
-                            break
-                    except Exception:
-                        pass
-        if proc.poll() is not None and s_stp.exists() and s_stp.stat().st_size > 10000:
-            done_ok = True
-            break
-        if proc.poll() is not None and not s_stp.exists():
-            break
-        time.sleep(1.0)
+            s_stp.unlink()
+        for stale in ("std.out", "traceback.log"):
+            sp = STAGE_PRT / stale
+            if sp.exists():
+                try:
+                    sp.unlink()
+                except Exception:
+                    pass
+        proc = subprocess.Popen(
+            [CREO_BAT, "-g:no_graphics", "-i:rpc_input", "export.txt"],
+            cwd=str(STAGE_PRT),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        last_sz = -1
+        stable_cnt = 0
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            if s_stp.exists():
+                sz = s_stp.stat().st_size
+                if sz > 10000:
+                    if sz == last_sz:
+                        stable_cnt += 1
+                    else:
+                        stable_cnt = 0
+                        last_sz = sz
+                    if stable_cnt >= 2:
+                        try:
+                            with s_stp.open("rb") as fh:
+                                fh.seek(max(0, sz - 512))
+                                tail = fh.read()
+                            if b"END-ISO-10303-21;" in tail:
+                                done_ok = True
+                                break
+                        except Exception:
+                            pass
+            if proc.poll() is not None and s_stp.exists() and s_stp.stat().st_size > 10000:
+                done_ok = True
+                break
+            if proc.poll() is not None and not s_stp.exists():
+                break
+            time.sleep(1.0)
 
-    # 자발 종료 3초 대기 후, 종료 확인 대화상자에 멈춘 경우 해당 PID 트리만 안전 종료
-    if proc.poll() is None:
-        try:
-            proc.wait(timeout=3.0)
-        except subprocess.TimeoutExpired:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+        # 자발 종료 3초 대기 후, 종료 확인 대화상자에 멈춘 경우 해당 PID 트리만 안전 종료
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        if done_ok and s_stp.exists():
+            break
+        if attempt < 3:
+            print(f"[WARN] Creo STEP 자동 추출 실패(시도 {attempt}/3) — 자동 재시도...")
+            time.sleep(1.5)
     if not done_ok or not s_stp.exists():
         raise RuntimeError("Creo PRT -> STEP 자동 추출에 실패했습니다. Creo에서 직접 STEP으로 저장 후 실행하세요.")
     if had_existing_stp:
@@ -5557,13 +6582,17 @@ def main() -> int:
     )
     meta["face_port_names"] = face_port_names
     meta["engraved_on_face"] = engraved_on_face
+    meta["annotated_on_face"] = prt_meta.get("annotated_on_face", set())
+    meta["opp_machined_on_face"] = prt_meta.get("opp_machined_on_face", set())
+    meta["projected_annot_notes"] = prt_meta.get("projected_annot_notes", [])
     meta["prt_meta"] = prt_meta
 
     print(f"  솔리드 {meta['n_solids']}개 중 본체 #{meta['selected_solid']} 선택 | 블록 {dims[0]:.1f}×{dims[1]:.1f}×{dims[2]:.1f} mm")
     print(f"  원통면 {meta['n_raw_cyls']}개 → 병합 {meta['n_merged_cyls']}개 | 원뿔/챔퍼 {len(meta.get('cone_segs', []))}개 | 토러스 {len(meta.get('torus_segs', []))}개 | 각인 선분 {len(meta.get('engravings', []))}개 → 가공 피처 그룹 {len(groups)}개")
     if prt_path:
         mt_info = f" | 모델트리명 {len(prt_meta.get('named_features', []))}건 중 {prt_meta.get('bound_model_tree_cnt', 0)}건 매칭" if prt_meta.get("named_features") else ""
-        print(f"  [PRT] {prt_path.name} | 가공홀 파일 {prt_meta['hole_files']} | font3d 각인 {prt_meta['font3d_texts']}{mt_info}")
+        an_info = f" | 3D주석 {len(prt_meta.get('annotation_notes', []))}건 중 {prt_meta.get('bound_annot_note_cnt', 0)}건 매칭" if prt_meta.get("annotation_notes") else ""
+        print(f"  [PRT] {prt_path.name} | 가공홀 파일 {prt_meta['hole_files']} | font3d 각인 {prt_meta['font3d_texts']}{mt_info}{an_info}")
     for g in groups:
         eng_tag = "각인" if g.is_engraved else ("캐비티" if g.is_cavity else "자동번호")
         print(f"    {g.port_name or g.fid:10s} [{g.entry_face:8s}] ({eng_tag:4s}) ({g.anchor[0]:5.1f},{g.anchor[1]:5.1f},{g.anchor[2]:5.1f})  {g.work_spec.replace(chr(10),' ')}")

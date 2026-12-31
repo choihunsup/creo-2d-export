@@ -1,6 +1,6 @@
 {
   "description": "Sun Hydraulics / Winner Hydraulics 호환 A시리즈 캐비티 표준 DB (22종, 2026년 18개 프로젝트 3D STEP·전송용 도면 실측 검증). L.S.(Locating Shoulder) 기준면은 블록 외측 카운터보어 바닥이 아니라 내부 Datum-A 가이드 보어 직상단 어깨면(0.4~0.7 mm 진입 챔퍼 직전 단차 끝점)임.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "cavities": [
     {
       "sun_code": "T-8A",
@@ -20,7 +20,7 @@
     {
       "sun_code": "T-162A",
       "canonical_key": "162A-2",
-      "aliases": ["162A-2", "T-162A", "162A", "162AA-2"],
+      "aliases": ["162A-2", "T-162A", "162A", "162AA-2", "162A-2_23-78", "162A-2_LS"],
       "series": "Series 0",
       "ports": 2,
       "thread": "M16x1.5-6H",
@@ -35,7 +35,7 @@
     {
       "sun_code": "T-163A",
       "canonical_key": "163A-3",
-      "aliases": ["163A-3", "T-163A", "163A"],
+      "aliases": ["163A-3", "T-163A", "163A", "163A-3_23-62"],
       "series": "Series 0",
       "ports": 3,
       "thread": "M16x1.5-6H",
@@ -67,7 +67,7 @@
     {
       "sun_code": "T-13A",
       "canonical_key": "13A-2",
-      "aliases": ["13A-2", "T-13A", "13A"],
+      "aliases": ["13A-2", "T-13A", "13A", "13A-2_21-82", "13A-2-LS"],
       "series": "Series 1",
       "ports": 2,
       "thread": "M20x1.5-6H",
@@ -131,7 +131,7 @@
     {
       "sun_code": "T-5A",
       "canonical_key": "5A-2",
-      "aliases": ["5A-2", "T-5A", "5A"],
+      "aliases": ["5A-2", "T-5A", "5A", "5A-2_23_78", "5A-2_LS"],
       "series": "Series 2",
       "ports": 2,
       "thread": "1-14 UNS-2B",
@@ -178,7 +178,7 @@
       "upper_bore_min_len": 12.0,
       "body_len_min": null,
       "body_len_max": null,
-      "default_ls_depth": 28.4,
+      "default_ls_depth": 20.4,
       "notes": "실측(41002, 41015, 41060): Ø27.39 / Ø26.19 / Ø25.40 / Ø23.70 / Ø22.24, LS=Ø27.39 끝점"
     },
     {
